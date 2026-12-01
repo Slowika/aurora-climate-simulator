@@ -3,14 +3,14 @@ name: rollout_aurora_cs
 version: 1
 display_name: Rollout AuroraCS
 type: command
-description: Run the AuroraCS autoregressive rollout conditioned on a CO2 forcing trajectory.
+description: Run the AuroraCS autoregressive rollout conditioned on a forcing trajectory.
 inputs:
   initial_condition:
     type: uri_folder
     description: Aurora-ready history window.
   forcing_trajectory:
     type: uri_file
-    description: Per-step CO2 forcing trajectory, a torch-saved 1-D tensor.
+    description: Per-step forcing trajectory, a torch-saved dict of names, values (steps, F) and mask (steps, F).
   model_id:
     type: string
     description: Registered AuroraCS model to roll out, e.g. 'aurora-cs-adapter/3'.
