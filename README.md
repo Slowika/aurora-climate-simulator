@@ -88,7 +88,10 @@ The examples encode the key parameters in the name; change them when you change 
 `jobs/fetch_era5_job.yml` fetches ERA5 initial conditions, and `jobs/fetch_co2_forcing_job.yml`
 fetches the CO2 series for an SSP scenario (`ssp126`, `ssp245`, `ssp370` or `ssp585`; coverage
 starts 2015-01).
-Both register an Azure ML data asset.
+`jobs/fetch_sst_forcing_job.yml` fetches the ERA5 global ocean-mean sea surface temperature
+(cos(latitude)-weighted, 6-hourly, in kelvin) as a CSV. ERA5 only covers the past, so this SST
+series cannot be used for rollouts into the future.
+All three register an Azure ML data asset.
 Run each once for a given date range, unless you are adding a disjoint range.
 A month interrupted part-way (for example by a failed job) is detected and fetched again on the
 next run, because a partly written shard still has its metadata but reads back as NaN where
@@ -106,6 +109,11 @@ az ml job create -f jobs/fetch_co2_forcing_job.yml --set name=fetch-co2-ssp245-2
   --set compute=azureml:$CPU_COMPUTE --set $WS \
   --set inputs.start_date=2020-01-01 inputs.end_date=2020-02-01 \
   --set inputs.scenario=ssp245 inputs.output_path=co2.csv inputs.asset_name=co2-forcing
+
+az ml job create -f jobs/fetch_sst_forcing_job.yml --set name=fetch-sst-2020-01 \
+  --set compute=azureml:$CPU_COMPUTE --set $WS \
+  --set inputs.start_date=2020-01-01 inputs.end_date=2020-01-31 \
+  --set outputs.output.path=sst.csv outputs.output.name=sst-forcing
 ```
 
 For ERA5 fetching, the `sharded` CLI argument and Azure ML job output represent the directory to
