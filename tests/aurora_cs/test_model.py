@@ -176,11 +176,15 @@ def test_standardising_forcing_tames_the_first_optimiser_step(tiny_batch):
     assert scaled < raw / 10
 
 
-def test_training_config_standardises_co2_to_unit_scale():
-    for ppm in (350.0, 430.0, 1000.0):
-        z = (ppm - MODEL_CONFIG["forcing_mean"]) / MODEL_CONFIG["forcing_scale"]
-        assert abs(z) < 10
-    assert MODEL_CONFIG["forcing_scale"] > 1
+@pytest.mark.parametrize(
+    ("name", "values"), [("co2", (350.0, 430.0, 1000.0)), ("sst", (286.0, 291.0, 296.0))]
+)
+def test_training_config_standardises_each_forcing_to_unit_scale(name, values):
+    i = MODEL_CONFIG["forcing_names"].index(name)
+    mean, scale = MODEL_CONFIG["forcing_mean"][i], MODEL_CONFIG["forcing_scale"][i]
+    for value in values:
+        assert abs((value - mean) / scale) < 10
+    assert len(MODEL_CONFIG["forcing_mean"]) == len(MODEL_CONFIG["forcing_scale"]) == 2
 
 
 def test_forcing_standardisation_survives_checkpoint_round_trip(tmp_path, tiny_batch):

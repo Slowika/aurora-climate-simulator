@@ -12,6 +12,9 @@ inputs:
   era5_data:
     type: uri_folder
     description: ERA5 archive (monthly zarr shards + statics) defining the training window.
+  sst_data:
+    type: uri_file
+    description: ERA5 ocean-mean SST series (CSV from fetch_sst_forcing).
   co2_data:
     type: uri_file
     description: CO2 concentration series (from fetch_co2_forcing), a CSV with time/co2_ppm columns.
@@ -57,6 +60,12 @@ inputs:
     description: >-
       Examples drawn uniformly at random (without replacement) for each epoch. Omit to use
       every example, shuffled.
+  forcing_dropout:
+    type: number
+    default: 0.1
+    description: >-
+      Probability of masking out each forcing, independently, for each training example, so the
+      model learns to work without it. Forcings with no value at a step are always masked.
   start_date:
     type: string
     optional: true
@@ -71,6 +80,7 @@ command: >-
   python train_aurora_cs.py
   --era5-data ${{inputs.era5_data}}
   --co2-data ${{inputs.co2_data}}
+  --sst-data ${{inputs.sst_data}}
   --model-name ${{inputs.model_name}}
   --epochs ${{inputs.epochs}}
   --lr ${{inputs.lr}}
@@ -79,6 +89,7 @@ command: >-
   $[[--checkpoint-container ${{inputs.checkpoint_container}}]]
   --checkpoint-every ${{inputs.checkpoint_every}}
   --loss ${{inputs.loss}}
+  --forcing-dropout ${{inputs.forcing_dropout}}
   $[[--samples-per-epoch ${{inputs.samples_per_epoch}}]]
   $[[--start-date ${{inputs.start_date}}]]
   $[[--end-date ${{inputs.end_date}}]]

@@ -68,32 +68,79 @@ def test_loss_overflow_is_rejected(prediction, target):
         training_losses.step_loss(prediction, target)
 
 
-@pytest.mark.parametrize("bad_source", ["input", "forcing"])
-def test_load_example_rejects_nonfinite_data(monkeypatch, prediction, target, tmp_path, bad_source):
-    if bad_source == "input":
-        with torch.no_grad():
-            prediction.atmos_vars["t"].fill_(float("nan"))
+EMPTY_FORCINGS = pd.DataFrame({"time": [], "co2_ppm": [], "sst_k": []})
+NO_LOOKUPS = {"co2": lambda when: 350.0, "sst": lambda when: 290.0}
+
+
+def test_load_example_rejects_nonfinite_input(monkeypatch, prediction, target, tmp_path):
+    with torch.no_grad():
+        prediction.atmos_vars["t"].fill_(float("nan"))
     monkeypatch.setattr(training_data, "build_batch", lambda *args: prediction)
     monkeypatch.setattr(training_data, "load_target", lambda *args: target)
-    monkeypatch.setattr(
-        training_data, "co2_ppm_for",
-        lambda *args: float("nan") if bad_source == "forcing" else 350.0,
-    )
-    with pytest.raises(FloatingPointError, match="input.atmos_vars.t|CO2 forcing"):
+    with pytest.raises(FloatingPointError, match="input.atmos_vars.t"):
         training_data.load_example(
-            tmp_path, {}, xr.Dataset(), pd.DataFrame(), pd.Timestamp("1990-01-01 06:00"),
+            tmp_path, {}, xr.Dataset(), NO_LOOKUPS, pd.Timestamp("1990-01-01 06:00"),
             torch.device("cpu"),
         )
+
+
+def test_load_example_masks_forcings_without_a_value(monkeypatch, prediction, target, tmp_path):
+    monkeypatch.setattr(training_data, "build_batch", lambda *args: prediction)
+    monkeypatch.setattr(training_data, "load_target", lambda *args: target)
+    lookups = {"co2": lambda when: float("nan"), "sst": lambda when: 291.0}
+
+    _, forcing, mask, _ = training_data.load_example(
+        tmp_path, {}, xr.Dataset(), lookups, pd.Timestamp("1990-01-01 06:00"), torch.device("cpu")
+    )
+
+    assert forcing.tolist() == [0.0, 291.0]
+    assert mask.tolist() == [False, True]
+
+
+def test_monthly_lookup_matches_the_calendar_month_only():
+    series = pd.DataFrame(
+        {"time": pd.to_datetime(["2020-01-01", "2020-02-01"]), "co2_ppm": [410.0, 411.0]}
+    )
+    lookup = training_data.monthly_lookup(series, "co2_ppm")
+
+    assert lookup(pd.Timestamp("2020-01-17 12:00")) == 410.0
+    assert lookup(pd.Timestamp("2020-03-01")) is None
+
+
+def test_exact_lookup_matches_the_timestamp_only():
+    series = pd.DataFrame(
+        {"time": pd.to_datetime(["2020-01-01 00:00", "2020-01-01 06:00"]), "sst_k": [290.0, 291.0]}
+    )
+    lookup = training_data.exact_lookup(series, "sst_k")
+
+    assert lookup(pd.Timestamp("2020-01-01 06:00")) == 291.0
+    assert lookup(pd.Timestamp("2020-01-01 12:00")) is None
+
+
+def test_missing_forcings_are_counted_at_each_examples_target_step():
+    lookups = {
+        "co2": lambda when: 350.0,
+        "sst": lambda when: None if when.hour == 12 else 290.0,
+    }
+    examples = [pd.Timestamp("2020-01-01 06:00"), pd.Timestamp("2020-01-01 12:00")]
+
+    assert training_data.count_missing_forcings(lookups, ("co2", "sst"), examples) == {
+        "co2": 0,
+        "sst": 1,
+    }
 
 
 @pytest.mark.parametrize("bad_stage", ["static", "gradient"])
 def test_main_fails_before_unsafe_work(monkeypatch, prediction, target, bad_stage):
     monkeypatch.setattr(
         sys, "argv",
-        ["train_aurora_cs.py", "--era5-data", "era5", "--co2-data", "co2.csv", "--model-name", "test"],
+        ["train_aurora_cs.py", "--era5-data", "era5", "--co2-data", "co2.csv", "--sst-data", "sst.csv", "--model-name", "test"],
     )
     monkeypatch.setattr(training.torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(training.pd, "read_csv", lambda *args, **kwargs: pd.DataFrame())
+    monkeypatch.setattr(
+        training.pd, "read_csv",
+        lambda *args, **kwargs: EMPTY_FORCINGS,
+    )
     static = xr.Dataset({
         name: float("nan") if bad_stage == "static" else 0.0
         for name in training.STATIC_VAR_MAP.values()
@@ -103,7 +150,7 @@ def test_main_fails_before_unsafe_work(monkeypatch, prediction, target, bad_stag
         training, "discover_examples", lambda *args: [pd.Timestamp("1990-01-01 06:00")]
     )
     monkeypatch.setattr(training, "find_incomplete_shards", lambda *args: {})
-    monkeypatch.setattr(training, "load_example", lambda *args: (prediction, 350.0, target))
+    monkeypatch.setattr(training, "load_example", lambda *args: (prediction, torch.tensor([350.0, 290.0]), torch.ones(2, dtype=torch.bool), target))
     model = torch.nn.Module()
     model.register_parameter("weight", torch.nn.Parameter(torch.tensor(1.0)))
     model.aurora = Mock()
@@ -224,7 +271,7 @@ def test_invalid_date_arguments_fail_before_training(monkeypatch, capsys, date_a
         [
             "train_aurora_cs.py",
             "--era5-data", "era5",
-            "--co2-data", "co2.csv",
+            "--co2-data", "co2.csv", "--sst-data", "sst.csv",
             "--model-name", "test-model",
             *date_args,
         ],
@@ -242,13 +289,13 @@ def test_main_passes_bounds_and_rejects_empty_selection(monkeypatch):
         [
             "train_aurora_cs.py",
             "--era5-data", "era5",
-            "--co2-data", "co2.csv",
+            "--co2-data", "co2.csv", "--sst-data", "sst.csv",
             "--model-name", "test-model",
             "--start-date", "1990-01-01",
             "--end-date", "2015-12-31",
         ],
     )
-    monkeypatch.setattr(training.pd, "read_csv", lambda *_, **__: pd.DataFrame())
+    monkeypatch.setattr(training.pd, "read_csv", lambda *_, **__: EMPTY_FORCINGS)
     monkeypatch.setattr(
         training.xr,
         "open_zarr",
@@ -275,8 +322,9 @@ TINY = dict(
     patch_size=4,
     max_history_size=1,
     use_lora=False,
-    forcing_mean=350.0,
-    forcing_scale=100.0,
+    forcing_names=("co2", "sst"),
+    forcing_mean=(350.0, 290.0),
+    forcing_scale=(100.0, 2.0),
 )
 EXAMPLES = list(pd.date_range("2000-01-01 06:00", periods=5, freq="6h"))
 FINGERPRINT = {"lr": 1e-3, "num_examples": len(EXAMPLES), "model_config": TINY}
@@ -306,7 +354,8 @@ def get_example(cur_t):
         "surf_vars": {k: torch.randn(v.shape, generator=generator) for k, v in batch.surf_vars.items()},
         "atmos_vars": {k: torch.randn(v.shape, generator=generator) for k, v in batch.atmos_vars.items()},
     }
-    return batch, 400.0 + cur_t.hour, target
+    forcing = torch.tensor([400.0 + cur_t.hour, 290.0 + cur_t.hour / 6])
+    return batch, forcing, torch.tensor([True, cur_t.hour != 12]), target
 
 
 @pytest.fixture(autouse=True)
@@ -455,7 +504,7 @@ def test_local_directories_still_work_without_a_filesystem(tmp_path):
 def invoke_main_until_data_load(monkeypatch, *extra, write_check=None):
     monkeypatch.setattr(
         sys, "argv",
-        ["train_aurora_cs.py", "--era5-data", "era5", "--co2-data", "co2.csv", "--model-name", "m", *extra],
+        ["train_aurora_cs.py", "--era5-data", "era5", "--co2-data", "co2.csv", "--sst-data", "sst.csv", "--model-name", "m", *extra],
     )
     monkeypatch.setattr(training, "check_writable", write_check or Mock())
     order = []
@@ -479,7 +528,7 @@ def test_main_checks_blob_access_before_any_data_is_loaded(monkeypatch):
 
 def test_main_stops_at_startup_when_blob_is_not_writable(monkeypatch):
     monkeypatch.setattr(training, "open_checkpoint_store", lambda *a, **k: (Mock(), "cont/prefix"))
-    monkeypatch.setattr(sys, "argv", ["t", "--era5-data", "e", "--co2-data", "c", "--model-name", "m",
+    monkeypatch.setattr(sys, "argv", ["t", "--era5-data", "e", "--co2-data", "c", "--sst-data", "s", "--model-name", "m",
                                       "--checkpoint-prefix", "p"])
     monkeypatch.setattr(training, "configure_mlflow_auth", lambda: None)
     monkeypatch.setattr(training, "check_writable", Mock(side_effect=PermissionError("denied")))
@@ -501,7 +550,7 @@ def test_main_stops_at_startup_when_blob_is_not_writable(monkeypatch):
 )
 def test_main_reports_bad_checkpoint_settings_as_usage_errors(monkeypatch, capsys, args, message):
     monkeypatch.setattr(
-        sys, "argv", ["t", "--era5-data", "e", "--co2-data", "c", "--model-name", "m", *args]
+        sys, "argv", ["t", "--era5-data", "e", "--co2-data", "c", "--sst-data", "s", "--model-name", "m", *args]
     )
     with pytest.raises(SystemExit) as exc:
         training.main()
@@ -637,11 +686,11 @@ def test_parse_rejects_anything_else(value):
 def invoke_main_capturing_train_loop(monkeypatch, *extra):
     monkeypatch.setattr(
         sys, "argv",
-        ["train_aurora_cs.py", "--era5-data", "era5", "--co2-data", "co2.csv",
+        ["train_aurora_cs.py", "--era5-data", "era5", "--co2-data", "co2.csv", "--sst-data", "sst.csv",
          "--model-name", "m", *extra],
     )
     monkeypatch.setattr(training.torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(training.pd, "read_csv", lambda *a, **k: pd.DataFrame())
+    monkeypatch.setattr(training.pd, "read_csv", lambda *a, **k: EMPTY_FORCINGS)
     monkeypatch.setattr(
         training.xr, "open_zarr",
         lambda *a, **k: xr.Dataset({n: 0.0 for n in training.STATIC_VAR_MAP.values()}),
@@ -674,6 +723,74 @@ def test_main_rejects_a_non_positive_sample_size(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         invoke_main_capturing_train_loop(monkeypatch, "--samples-per-epoch", "0")
     assert "expected a positive integer" in capsys.readouterr().err
+
+
+def test_main_passes_forcing_dropout_and_records_it_in_the_fingerprint(monkeypatch):
+    call = invoke_main_capturing_train_loop(monkeypatch, "--forcing-dropout", "0.25")
+    assert call.kwargs["forcing_dropout"] == 0.25
+    assert call.kwargs["fingerprint"]["forcing_dropout"] == 0.25
+
+
+def test_main_forcing_dropout_defaults_to_a_tenth(monkeypatch):
+    call = invoke_main_capturing_train_loop(monkeypatch)
+    assert call.kwargs["forcing_dropout"] == 0.1
+
+
+@pytest.mark.parametrize("value", ["-0.1", "1.5", "lots"])
+def test_main_rejects_an_invalid_forcing_dropout(monkeypatch, capsys, value):
+    with pytest.raises(SystemExit):
+        invoke_main_capturing_train_loop(monkeypatch, "--forcing-dropout", value)
+    assert "expected a probability" in capsys.readouterr().err
+
+
+def test_zero_dropout_leaves_the_mask_alone():
+    mask = torch.tensor([True, False])
+    assert torch.equal(training.drop_forcings(mask, 0.0, 0, EXAMPLES[0]), mask)
+
+
+def test_certain_dropout_masks_every_forcing():
+    mask = torch.tensor([True, True])
+    assert not training.drop_forcings(mask, 1.0, 0, EXAMPLES[0]).any()
+
+
+def test_dropout_never_restores_a_missing_forcing():
+    mask = torch.tensor([True, False])
+    for epoch in range(20):
+        assert not training.drop_forcings(mask, 0.5, epoch, EXAMPLES[0])[1]
+
+
+def test_dropout_is_deterministic_per_epoch_and_example_and_varies_between_them():
+    mask = torch.ones(2, dtype=torch.bool)
+    first = training.drop_forcings(mask, 0.5, 3, EXAMPLES[1])
+    assert torch.equal(first, training.drop_forcings(mask, 0.5, 3, EXAMPLES[1]))
+    draws = {tuple(training.drop_forcings(mask, 0.5, e, EXAMPLES[1]).tolist()) for e in range(30)}
+    assert len(draws) > 1
+
+
+@pytest.mark.parametrize("crash_after", [2, 7])
+def test_resume_with_forcing_dropout_matches_uninterrupted_training(tmp_path, crash_after):
+    def run(directory=None, fail_after_calls=None):
+        model = build_model()
+        optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+        calls = 0
+
+        def counting(cur_t):
+            nonlocal calls
+            calls += 1
+            if fail_after_calls is not None and calls > fail_after_calls:
+                raise RuntimeError("simulated crash")
+            return get_example(cur_t)
+
+        training.train_loop(
+            model, optimizer, EXAMPLES, counting, 3, checkpoint_dir=directory, checkpoint_every=2,
+            fingerprint=FINGERPRINT, forcing_dropout=0.5,
+        )
+        return {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+
+    expected = run()
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        run(str(tmp_path), fail_after_calls=crash_after)
+    assert_same(run(str(tmp_path)), expected)
 
 
 SURF = ("2t", "10u", "10v", "msl")

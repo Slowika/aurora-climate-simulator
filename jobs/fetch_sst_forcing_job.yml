@@ -1,0 +1,42 @@
+# Submit a `fetch_sst_forcing` run as an Azure ML command job on an existing compute:
+#
+#   az ml job create -f jobs/fetch_sst_forcing_job.yml
+#
+# Fill in the placeholders below, or override individual ones at submit time, e.g.:
+#
+#   az ml job create -f jobs/fetch_sst_forcing_job.yml \
+#       --set inputs.start_date=2020-01-01 --set inputs.end_date=2020-02-28
+#
+# Runs `data.fetch_sst_forcing` in the `aurora-cs-data-env` environment (see fetch_era5_job.yml
+# for registration), with the inputs below forwarded as CLI args.
+$schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
+
+display_name: fetch_sst_forcing
+
+code: ../data
+environment: azureml:aurora-cs-data-env@latest
+command: >-
+  python fetch_sst_forcing.py
+  --start-date ${{inputs.start_date}}
+  --end-date ${{inputs.end_date}}
+  --output ${{outputs.output}}
+
+inputs:
+  start_date: <START_DATE>
+  end_date: <END_DATE>
+
+outputs:
+  output:
+    type: uri_file
+    path: <OUTPUT_PATH>
+    name: <AZUREML_DATA_ASSET_NAME>
+    # version optional, Azure ML auto-increments from 1 if absent
+    # version: <AZUREML_DATA_ASSET_VERSION>
+
+compute: azureml:<COMPUTE_NAME>
+# Azure ML uses the compute's managed identity to access the mounted output.
+identity:
+  type: managed
+# Reads one global single-level field per 6 hours from GCS; leave generous headroom for long ranges.
+limits:
+  timeout: 14400

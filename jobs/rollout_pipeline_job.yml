@@ -9,6 +9,8 @@
 #       --set inputs.num_steps=8 --set inputs.start_time=2020-06-01T00:00:00
 #
 # `era5_data` and `co2_data` should be registered assets (from fetch_era5 / fetch_co2_forcing).
+# `sst_data` is a registered asset from fetch_sst_forcing. Models trained with SST need it; a model
+# trained on CO2 alone ignores it.
 # `model_id` is a model registered by train_aurora_cs, as '<model_name>/<version>'.
 # Components are referenced by path, so no separate component registration is needed.
 # Each step runs as the compute's managed identity (the storage account is AAD-only).
@@ -27,6 +29,9 @@ inputs:
   co2_data:
     type: uri_file
     path: azureml:<CO2_ASSET_NAME>:<CO2_ASSET_VERSION>
+  sst_data:
+    type: uri_file
+    path: azureml:<SST_ASSET_NAME>:<SST_ASSET_VERSION>
   model_id: <MODEL_NAME>/<MODEL_VERSION>
   start_time: <START_TIME>
   num_steps: 40
@@ -55,6 +60,7 @@ jobs:
       type: managed
     inputs:
       co2_data: ${{parent.inputs.co2_data}}
+      sst_data: ${{parent.inputs.sst_data}}
       start_time: ${{parent.inputs.start_time}}
       num_steps: ${{parent.inputs.num_steps}}
 
