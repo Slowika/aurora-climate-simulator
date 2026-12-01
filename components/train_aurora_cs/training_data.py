@@ -1,8 +1,9 @@
-"""Loading, discovery and validation of the ERA5 and CO2 data for `train_aurora_cs`."""
+"""Loading, discovery and validation of the ERA5 and forcing data for `train_aurora_cs`."""
 
 import json
 import math
 import re
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import xarray as xr
 
 from aurora import Batch, Metadata
 
-from training_constants import ATMOS_VAR_MAP, PATCH_SIZE, SIX_HOURS, STATIC_VAR_MAP, SURF_VAR_MAP
+from training_constants import ATMOS_VAR_MAP, FORCING_NAMES, PATCH_SIZE, SIX_HOURS, STATIC_VAR_MAP, SURF_VAR_MAP
 
 
 def open_month(era5_data: Path, cache: dict, year: int, month: int) -> xr.Dataset:
@@ -40,13 +41,57 @@ def discover_times(era5_data: Path, cache: dict) -> list[pd.Timestamp]:
     return sorted(times)
 
 
-def co2_ppm_for(co2: pd.DataFrame, when: pd.Timestamp) -> float:
-    """Look up the monthly-mean CO2 ppm for `when`, falling back to the nearest month."""
-    exact = co2[(co2["time"].dt.year == when.year) & (co2["time"].dt.month == when.month)]
-    if len(exact):
-        return float(exact["co2_ppm"].iloc[0])
-    idx = (co2["time"] - when).abs().idxmin()
-    return float(co2.loc[idx, "co2_ppm"])
+ForcingLookup = Callable[[pd.Timestamp], float | None]
+"""Maps a timestamp to a forcing value, or None where the source has no value for it."""
+
+
+def monthly_lookup(series: pd.DataFrame, column: str) -> ForcingLookup:
+    """Lookup of a monthly series by calendar month; months absent from it have no value."""
+    by_month: dict[tuple[int, int], float] = {}
+    for when, value in zip(series["time"], series[column]):
+        by_month.setdefault((when.year, when.month), float(value))
+    return lambda when: by_month.get((when.year, when.month))
+
+
+def exact_lookup(series: pd.DataFrame, column: str) -> ForcingLookup:
+    """Lookup of a sub-monthly series by exact timestamp; other timestamps have no value."""
+    by_time = dict(zip(series["time"], series[column].astype(float)))
+    return lambda when: by_time.get(when)
+
+
+def build_forcing_lookups(co2: pd.DataFrame, sst: pd.DataFrame) -> dict[str, ForcingLookup]:
+    """Lookups for every forcing in `FORCING_NAMES`, keyed by name."""
+    return {
+        "co2": monthly_lookup(co2, "co2_ppm"),
+        "sst": exact_lookup(sst, "sst_k"),
+    }
+
+
+def forcing_at(
+    lookups: dict[str, ForcingLookup], names: tuple[str, ...], when: pd.Timestamp
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The forcing vector at `when`, ordered as `names`, and a bool mask of which are present.
+
+    A forcing with no finite value at `when` is absent (masked, value 0) rather than an error.
+    """
+    values = [lookups[name](when) for name in names]
+    present = [v is not None and math.isfinite(v) for v in values]
+    return (
+        torch.tensor([v if ok else 0.0 for v, ok in zip(values, present)], dtype=torch.float32),
+        torch.tensor(present, dtype=torch.bool),
+    )
+
+
+def count_missing_forcings(
+    lookups: dict[str, ForcingLookup], names: tuple[str, ...], examples: list[pd.Timestamp]
+) -> dict[str, int]:
+    """For each forcing, how many `examples` have no value at their target step."""
+    counts = dict.fromkeys(names, 0)
+    for cur_t in examples:
+        _, present = forcing_at(lookups, names, cur_t + SIX_HOURS)
+        for name, ok in zip(names, present.tolist()):
+            counts[name] += not ok
+    return counts
 
 
 def build_batch(era5_data: Path, cache: dict, static: xr.Dataset, when: pd.Timestamp) -> Batch:
@@ -150,23 +195,21 @@ def load_example(
     era5_data: Path,
     cache: dict,
     static: xr.Dataset,
-    co2: pd.DataFrame,
+    lookups: dict[str, ForcingLookup],
     cur_t: pd.Timestamp,
     device: torch.device,
-) -> tuple[Batch, float, dict]:
+) -> tuple[Batch, torch.Tensor, torch.Tensor, dict]:
     """Load one training example on demand (so memory stays flat in the dataset size): the
-    2-step history window ending at `cur_t` on `device`, the CO2 forcing value for the next
-    step, and the ground-truth next step (left on the CPU)."""
+    2-step history window ending at `cur_t` on `device`, the forcing vector and presence mask
+    for the next step (on `device`), and the ground-truth next step (left on the CPU)."""
     next_t = cur_t + SIX_HOURS
     batch = build_batch(era5_data, cache, static, cur_t).to(device)
     for group, variables in (("surf_vars", batch.surf_vars), ("atmos_vars", batch.atmos_vars)):
         for name, value in variables.items():
             require_finite(value, f"input.{group}.{name}, history ending {cur_t}")
     target = load_target(era5_data, cache, next_t, batch.metadata.lat.shape[0])
-    forcing = co2_ppm_for(co2, next_t)
-    if not math.isfinite(forcing):
-        raise FloatingPointError(f"Non-finite CO2 forcing at {next_t}.")
-    return batch, forcing, target
+    forcing, mask = forcing_at(lookups, FORCING_NAMES, next_t)
+    return batch, forcing.to(device), mask.to(device), target
 
 
 def require_finite(value: torch.Tensor, context: str) -> None:
