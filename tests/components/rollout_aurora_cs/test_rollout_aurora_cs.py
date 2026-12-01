@@ -8,6 +8,7 @@ import os
 import sys
 
 import pytest
+import torch
 
 import aurora_cs
 from components.rollout_aurora_cs import rollout_aurora_cs as rollout
@@ -56,3 +57,34 @@ def test_the_submitter_token_is_gone_by_the_first_mlflow_request_on_azure_ml(mon
         lambda: seen.update(token=os.environ.get("MLFLOW_TRACKING_TOKEN"), client=os.environ.get("AZURE_CLIENT_ID")),
     )
     assert seen == {"token": None, "client": "compute-identity"}
+
+
+def make_trajectory(names, steps=3):
+    values = torch.arange(steps * len(names), dtype=torch.float32).reshape(steps, len(names))
+    mask = torch.ones(steps, len(names), dtype=torch.bool)
+    mask[1, -1] = False
+    return {"names": list(names), "values": values, "mask": mask}
+
+
+def test_select_forcing_follows_the_models_order():
+    values, mask = rollout.select_forcing(make_trajectory(["co2", "sst"]), ("sst", "co2"), 3)
+
+    assert values.tolist() == [[1.0, 0.0], [3.0, 2.0], [5.0, 4.0]]
+    assert mask.tolist() == [[True, True], [False, True], [True, True]]
+
+
+def test_select_forcing_ignores_columns_the_model_does_not_use():
+    values, mask = rollout.select_forcing(make_trajectory(["co2", "sst"]), ("co2",), 3)
+
+    assert values.shape == mask.shape == (3, 1)
+    assert values[:, 0].tolist() == [0.0, 2.0, 4.0]
+
+
+def test_select_forcing_rejects_a_missing_forcing():
+    with pytest.raises(ValueError, match="missing: \\['sst'\\]"):
+        rollout.select_forcing(make_trajectory(["co2"]), ("co2", "sst"), 3)
+
+
+def test_select_forcing_rejects_a_trajectory_shorter_than_the_rollout():
+    with pytest.raises(ValueError, match="needs at least one step"):
+        rollout.select_forcing(make_trajectory(["co2"], steps=2), ("co2",), 3)
