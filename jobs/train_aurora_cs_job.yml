@@ -10,7 +10,8 @@
 # Uses the `aurora-cs-torch-env` environment (register it first with
 # `az ml environment create -f environment/torch/environment.yml`).
 #
-# `era5_data` and `co2_data` should be registered assets (from fetch_era5 / fetch_co2_forcing).
+# `era5_data`, `co2_data` and `sst_data` should be registered assets (from fetch_era5 /
+# fetch_co2_forcing / fetch_sst_forcing). Forcing values missing at a step are masked out.
 # Training runs one forward/backward pass per adjacent triple of 6-hourly steps found in
 # `era5_data` - no separate rollout-preparation step is needed.
 #
@@ -27,6 +28,9 @@ inputs:
   co2_data:
     type: uri_file
     path: azureml:<CO2_ASSET_NAME>:<CO2_ASSET_VERSION>
+  sst_data:
+    type: uri_file
+    path: azureml:<SST_ASSET_NAME>:<SST_ASSET_VERSION>
   model_name: <MODEL_NAME>
   epochs: 5
   lr: 0.0001
@@ -46,6 +50,8 @@ inputs:
   # Training loss: `raw` (MSE in physical units) or `normalised` (per-variable scaled,
   # latitude-weighted). Use a separate model name and checkpoint prefix for each loss.
   loss: raw
+  # Probability of masking out each forcing, independently, for each example (0 disables).
+  forcing_dropout: 0.1
   # (OPTIONAL) Train on this many randomly drawn examples per epoch instead of all of them.
   # Uncomment here and under `jobs.train_aurora_cs.inputs` below; leave out to use every example.
   # samples_per_epoch: 100
@@ -57,12 +63,14 @@ jobs:
     inputs:
       era5_data: ${{inputs.era5_data}}
       co2_data: ${{inputs.co2_data}}
+      sst_data: ${{inputs.sst_data}}
       model_name: ${{inputs.model_name}}
       epochs: ${{inputs.epochs}}
       lr: ${{inputs.lr}}
       start_date: ${{inputs.start_date}}
       end_date: ${{inputs.end_date}}
       loss: ${{inputs.loss}}
+      forcing_dropout: ${{inputs.forcing_dropout}}
       # samples_per_epoch: ${{inputs.samples_per_epoch}}
       checkpoint_prefix: ${{inputs.checkpoint_prefix}}
       checkpoint_account: ${{inputs.checkpoint_account}}
