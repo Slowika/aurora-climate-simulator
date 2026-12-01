@@ -3,11 +3,17 @@ name: prepare_forcing_trajectory
 version: 1
 display_name: Prepare forcing trajectory
 type: command
-description: Build the per-step CO2 forcing trajectory for a rollout window.
+description: Build the per-step forcing trajectory (CO2 and, optionally, SST) for a rollout window.
 inputs:
   co2_data:
     type: uri_file
     description: CO2 forcing series (input4MIPs-derived CSV).
+  sst_data:
+    type: uri_file
+    optional: true
+    description: >-
+      ERA5 ocean-mean SST series (CSV from fetch_sst_forcing). When omitted the trajectory holds CO2
+      only; steps the series does not cover are masked as missing.
   start_time:
     type: string
     description: Rollout start timestamp, ISO 8601.
@@ -17,12 +23,13 @@ inputs:
 outputs:
   forcing_trajectory:
     type: uri_file
-    description: Per-step CO2 forcing trajectory.
+    description: Per-step forcing trajectory, a torch-saved dict of names, values (steps, F) and mask (steps, F).
 code: .
 environment: azureml:aurora-cs-torch-env@latest
 command: >-
   python prepare_forcing_trajectory.py
   --co2-data ${{inputs.co2_data}}
+  $[[--sst-data ${{inputs.sst_data}}]]
   --start-time ${{inputs.start_time}}
   --num-steps ${{inputs.num_steps}}
   --forcing-trajectory ${{outputs.forcing_trajectory}}
