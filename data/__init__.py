@@ -8,4 +8,6 @@ fetch_co2_forcing
     CLI producer: fetch input4MIPs CO2 concentration data for a given SSP scenario.
 fetch_era5
     CLI producer: fetch ERA5 data from the Google Cloud Platform analysis-ready dataset.
+fetch_sst_forcing
+    CLI producer: fetch the ERA5 global ocean-mean sea surface temperature as a forcing series.
 """
