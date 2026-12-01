@@ -21,7 +21,7 @@ aurora-climate-simulator/
 ├── aurora_cs/                      The `aurora_cs` model package
 ├── components/                     Azure ML component definitions
 |   ├── evaluate_rollout/           Rollout prediction evaluation
-|   ├── prepare_forcing_trajectory/ Rollout CO2 forcing trajectory preparation
+|   ├── prepare_forcing_trajectory/ Rollout forcing trajectory preparation
 |   ├── prepare_initial_condition/  Rollout initial condition preparation
 |   ├── rollout_aurora_cs/          Autoregressive rollout execution
 |   └── train_aurora_cs/            Aurora CS training execution
@@ -186,10 +186,13 @@ az ml job create -f jobs/train_aurora_cs_job.yml --set name=train-aurora-cs-2020
 ### 3. Roll out (repeatable)
 
 `jobs/rollout_pipeline_job.yml` can be run as often as you like.
-Its inputs are the two data assets, the registered model as `<name>/<version>`, a start time and a
-number of steps.
+Its inputs are the ERA5, CO2 and SST data assets, the registered model as `<name>/<version>`, a
+start time and a number of steps.
 The start time must lie inside the fetched ERA5 range, and the CO2 series must cover the rollout
 window.
+The SST series is ERA5, so it only covers the past: a rollout step it does not cover has SST
+masked out as missing.
+A model trained on CO2 alone ignores the SST asset, but a model trained with SST needs it.
 
 ```bash
 az ml job create -f jobs/rollout_pipeline_job.yml --set name=rollout-aurora-cs-2020-01-02-40steps \
@@ -197,6 +200,7 @@ az ml job create -f jobs/rollout_pipeline_job.yml --set name=rollout-aurora-cs-2
   --set jobs.rollout_aurora_cs.compute=azureml:$GPU_COMPUTE \
   --set inputs.era5_data.path=azureml:era5-weather@latest \
   --set inputs.co2_data.path=azureml:co2-forcing@latest \
+  --set inputs.sst_data.path=azureml:sst-forcing@latest \
   --set inputs.model_id=aurora-cs/1 \
   --set inputs.start_time=2020-01-02T00:00:00 --set inputs.num_steps=40 \
   --set inputs.output_prefix=rollouts/2020-01-02 --set inputs.output_asset_name=rollout-2020-01-02 \
@@ -210,15 +214,19 @@ The two prepare steps are independent and feed the rollout:
 - `prepare_initial_condition` takes the ERA5 asset and the start time.
   It writes `batch.pt`, an `aurora.Batch` holding the two-step history window (the start time and
   the step 6 hours before it) of surface, atmospheric and static variables.
-- `prepare_forcing_trajectory` takes the CO2 asset, the start time and the number of steps.
-  It writes a 1-D tensor with the CO2 concentration (ppm) for each 6-hourly rollout step, repeating
-  the monthly value without interpolation.
+- `prepare_forcing_trajectory` takes the CO2 asset, the SST asset (optional for the component
+  itself, but passed by the pipeline), the start time and the number of steps.
+  It writes a dict with the forcing `names`, a `(steps, F)` tensor of `values` and a `(steps, F)`
+  boolean `mask` (True where present). CO2 (ppm) repeats the monthly value without interpolation.
+  SST (K), if given, is matched to the exact 6-hourly step; a step it does not cover is masked as
+  missing rather than approximated.
 - `rollout_aurora_cs` takes both outputs and the registered model.
-  At each step the model predicts the next 6 hours conditioned on that step's CO2 value, and the
-  prediction is fed back in as the newest history step.
-  It logs the CO2 value and a simple summary of each prediction to MLflow, and writes every step
-  as NetCDF to `<output_prefix>/<YYYYmmddTHHMMSS>.nc` on the workspace blob datastore (the
-  timestamp is the time the prediction refers to), and registers the folder as the data asset
+  At each step the model predicts the next 6 hours conditioned on that step's forcings (the
+  columns named by the model's `forcing_names`, with the mask), and the prediction is fed back in
+  as the newest history step.
+  It logs each present forcing value and a simple summary of each prediction to MLflow, and writes
+  every step as NetCDF to `<output_prefix>/<YYYYmmddTHHMMSS>.nc` on the workspace blob datastore
+  (the timestamp is the time the prediction refers to), and registers the folder as the data asset
   `output_asset_name`.
 - `evaluate_rollout` takes the ERA5 asset, plus optional predictions and baseline rollout (neither is wired
   up yet).
@@ -237,8 +245,10 @@ The two prepare steps are independent and feed the rollout:
    separate pipelines.
 2. The AuroraCS model now accepts a vector of scalar forcings (`forcing_names`), and can ignore
    some of them, either statically (`active_forcings`) or per call (`forcing_mask`).
-   The training, rollout and data pipeline still only supply CO2.
-   Adding sea surface temperature (SST) there, including handling missing data, is still to do.
+   Data fetching, trajectory preparation and the rollout can now supply SST alongside CO2
+   (`jobs/fetch_sst_forcing_job.yml`, and the optional `sst_data` input of the rollout pipeline).
+   Training still only supplies CO2; adding SST there, including handling missing data, is still
+   to do. A model trained on CO2 alone ignores the SST column of the trajectory.
 3. Continuous integration (CI) will be added.
    There is currently no CI at all, so the unit tests only run when someone runs them by hand.
    CI will run them on both CPU and GPU runners.
