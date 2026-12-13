@@ -1,14 +1,17 @@
 # Aurora-CS
 
-Aurora-CS is a CO2-conditioned climate emulator built on
+Aurora-CS is a forcing-conditioned climate emulator built on
 [Aurora](https://github.com/microsoft/aurora).
 The aim is to use Aurora for long-term climate simulations, while taking into account the variables
 that matter for long-term climate prediction.
-CO2 is supported today, and others, such as sea surface temperature (SST), are planned.
+CO2 and sea surface temperature (SST) are supported today, as a vector of scalar forcings
+(`forcing_names`).
+The model can ignore some of them, either statically (`active_forcings`) or per call
+(`forcing_mask`).
 The pretrained Aurora weights stay frozen.
 A small forcing encoder and per-block, zero-initialised AdaLN-Zero adapters learn to condition the
-forecast on atmospheric CO2.
-The result is a 6-hourly autoregressive rollout under a chosen CO2 trajectory.
+forecast on the forcings (atmospheric CO2 and SST).
+The result is a 6-hourly autoregressive rollout under chosen forcing trajectories.
 
 This repo is the canonical implementation of the AuroraCS model (the `aurora_cs` package).
 It also holds the associated scripts, run as Azure ML jobs: data fetching as command jobs,
@@ -137,8 +140,20 @@ Use `inputs.start_date=1990-01-01 inputs.end_date=2015-12-31` to restrict traini
 those dates, inclusive. Both history steps and the target must lie inside the window.
 Each bound defaults to `unbounded`, preserving training on all available ERA5 timestamps.
 Filtering does not fetch missing ERA5 data: the asset must already contain the requested
-months, and missing/gapped examples are skipped. Ensure the CO2 CSV covers those months too.
+months, and missing/gapped examples are skipped.
 For multi-year training, increase `limits.timeout` from its two-hour default.
+
+The model is conditioned on the forcings it is given data for: CO2 (`inputs.co2_data`, required) and
+SST (`inputs.sst_data`, optional; leave it out, here and in the job, to train on CO2 alone).
+The forcings are looked up exactly as for a rollout, through `aurora_cs/forcing.py`.
+A forcing with no value for an example's target step is masked out for that example rather than
+failing the run: CO2 is matched by calendar month and SST by exact 6-hourly timestamp, so a CSV
+that does not cover the training window means that forcing is masked there.
+Training logs how many examples are missing each forcing.
+`inputs.forcing_dropout` (default 0.1, 0 disables) additionally masks each forcing at random,
+independently per example, so the model also learns to work without it.
+The drop is seeded by epoch and example, so resumed runs repeat it exactly.
+Checkpoints from before the SST forcing existed do not load into this model and need retraining.
 
 Training writes resumable checkpoints (trainable weights, optimiser state and position in the
 epoch) every `checkpoint_every` steps, keeping the newest two. They go straight to blob storage
@@ -180,6 +195,7 @@ az ml job create -f jobs/train_aurora_cs_job.yml --set name=train-aurora-cs-2020
   --set compute=azureml:$GPU_COMPUTE \
   --set inputs.era5_data.path=azureml:era5-weather@latest \
   --set inputs.co2_data.path=azureml:co2-forcing@latest \
+  --set inputs.sst_data.path=azureml:sst-forcing@latest \
   --set inputs.model_name=aurora-cs --set inputs.epochs=5
 ```
 
@@ -221,7 +237,7 @@ pipeline outputs (`initial_condition`, `forcing_trajectory`):
   boolean `mask` (True where present). CO2 (ppm) repeats the monthly value without interpolation.
   SST (K), if given, is matched to the exact 6-hourly step.
   The forcings, how each is looked up and the trajectory format are defined once, in
-  `aurora_cs/forcing.py`, which the rollout (and later training) shares; adding a forcing means
+  `aurora_cs/forcing.py`, which training and the rollout share; adding a forcing means
   adding an entry there.
 - `rollout_aurora_cs` takes both outputs and the registered model.
   At each step the model predicts the next 6 hours conditioned on that step's forcings (the
@@ -233,7 +249,7 @@ pipeline outputs (`initial_condition`, `forcing_trajectory`):
   `output_asset_name`.
 - `evaluate_rollout` takes the ERA5 asset, plus optional predictions and baseline rollout (neither is wired
   up yet).
-  It is meant to score the predictions against ERA5, and against raw Aurora to show what the CO2
+  It is meant to score the predictions against ERA5, and against raw Aurora to show what the forcing
   conditioning adds.
   It is currently a stub that logs a warning and produces no output.
 
@@ -246,13 +262,7 @@ pipeline outputs (`initial_condition`, `forcing_trajectory`):
    How the baseline is run and passed to `evaluate_rollout` is not decided yet.
    The current pipeline structure may change, for example by splitting rollout and evaluation into
    separate pipelines.
-2. The AuroraCS model now accepts a vector of scalar forcings (`forcing_names`), and can ignore
-   some of them, either statically (`active_forcings`) or per call (`forcing_mask`).
-   Data fetching, trajectory preparation and the rollout can now supply SST alongside CO2
-   (`jobs/fetch_sst_forcing_job.yml`, and the optional `sst_data` input of the rollout pipeline).
-   Training still only supplies CO2; adding SST there, including handling missing data, is still
-   to do. A model trained on CO2 alone ignores the SST column of the trajectory.
-3. Continuous integration (CI) will be added.
+2. Continuous integration (CI) will be added.
    There is currently no CI at all, so the unit tests only run when someone runs them by hand.
    CI will run them on both CPU and GPU runners.
    Some tests need a GPU and are skipped on machines without one.

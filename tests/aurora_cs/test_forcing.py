@@ -36,6 +36,17 @@ def test_model_config_follows_the_requested_order() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("name", "values"), [("co2", (350.0, 430.0, 1000.0)), ("sst", (286.0, 291.0, 296.0))]
+)
+def test_each_forcing_is_standardised_to_unit_scale(name: str, values: tuple[float, ...]) -> None:
+    config = forcing.model_config([name])
+
+    for value in values:
+        assert abs((value - config["forcing_mean"][0]) / config["forcing_scale"][0]) < 10
+    assert config["forcing_scale"][0] > 1
+
+
 def test_unknown_forcings_are_rejected() -> None:
     with pytest.raises(ValueError, match="Unknown forcing 'wind'"):
         forcing.model_config(["wind"])
