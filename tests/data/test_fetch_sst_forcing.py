@@ -21,16 +21,6 @@ def make_source(values: np.ndarray, lat: list[float], times: pd.DatetimeIndex) -
     )
 
 
-def test_six_hourly_times_cover_whole_months() -> None:
-    """Test that partial-month bounds expand to the whole months at 6-hourly cadence."""
-    times = fetch_sst_forcing.six_hourly_times(
-        pd.Timestamp("2020-01-15"), pd.Timestamp("2020-02-10")
-    )
-    assert times[0] == pd.Timestamp("2020-01-01 00:00")
-    assert times[-1] == pd.Timestamp("2020-02-29 18:00")
-    assert len(times) == (31 + 29) * 4
-
-
 def test_ocean_mean_is_latitude_weighted_and_skips_land() -> None:
     """Test that NaN (land) cells are excluded and rows are weighted by cos(latitude)."""
     times = pd.date_range("2020-01-01", periods=1, freq="6h")

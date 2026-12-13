@@ -13,22 +13,19 @@ auto-registered as an Azure ML data asset under a given name and optional versio
 """
 
 import argparse
-import calendar
 import json
 import logging
 import math
 import re
 from pathlib import Path
 
-import gcsfs
 import numpy as np
 import pandas as pd
 import xarray as xr
+from era5_utils import open_era5, six_hourly_times
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 logger = logging.getLogger(__name__)
-
-ZARR_URL = "gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3"
 
 SURF_VAR_MAP = {
     "2t": "2m_temperature",
@@ -107,12 +104,8 @@ def fetch_month(ds: xr.Dataset, year: int, month: int, store: Path) -> None:
         Local path to which the month's data will be written in Zarr format.
 
     """
-    _, last_day = calendar.monthrange(year, month)
-    times = pd.date_range(
-        pd.Timestamp(year=year, month=month, day=1),
-        pd.Timestamp(year=year, month=month, day=last_day, hour=23),
-        freq="6h",
-    )
+    first_day = pd.Timestamp(year=year, month=month, day=1)
+    times = six_hourly_times(first_day, first_day)
     variables = list(SURF_VAR_MAP.values()) + list(ATMOS_VAR_MAP.values())
     subset = ds[variables].sel(time=times, level=ATMOS_LEVELS)
     subset.to_zarr(store, mode="w")  # type: ignore[invalid-argument-type]
@@ -227,9 +220,7 @@ def main() -> None:
     need_static = not static_path.exists()
 
     if missing_shards or need_static:
-        logger.info("Opening source store: url=%s", ZARR_URL)
-        gcs = gcsfs.GCSFileSystem(token="anon")  # noqa: S106
-        ds = xr.open_zarr(gcs.get_mapper(ZARR_URL), chunks={"time": 1})
+        ds = open_era5(chunks={"time": 1})
 
         if need_static:
             logger.info("Writing static variables: path=%s", static_path)
