@@ -143,7 +143,9 @@ Filtering does not fetch missing ERA5 data: the asset must already contain the r
 months, and missing/gapped examples are skipped.
 For multi-year training, increase `limits.timeout` from its two-hour default.
 
-The model is conditioned on CO2 and SST (`inputs.co2_data` and `inputs.sst_data`, both required).
+The model is conditioned on the forcings it is given data for: CO2 (`inputs.co2_data`, required) and
+SST (`inputs.sst_data`, optional; leave it out, here and in the job, to train on CO2 alone).
+The forcings are looked up exactly as for a rollout, through `aurora_cs/forcing.py`.
 A forcing with no value for an example's target step is masked out for that example rather than
 failing the run: CO2 is matched by calendar month and SST by exact 6-hourly timestamp, so a CSV
 that does not cover the training window means that forcing is masked there.
@@ -235,7 +237,7 @@ pipeline outputs (`initial_condition`, `forcing_trajectory`):
   boolean `mask` (True where present). CO2 (ppm) repeats the monthly value without interpolation.
   SST (K), if given, is matched to the exact 6-hourly step.
   The forcings, how each is looked up and the trajectory format are defined once, in
-  `aurora_cs/forcing.py`, which the rollout (and later training) shares; adding a forcing means
+  `aurora_cs/forcing.py`, which training and the rollout share; adding a forcing means
   adding an entry there.
 - `rollout_aurora_cs` takes both outputs and the registered model.
   At each step the model predicts the next 6 hours conditioned on that step's forcings (the

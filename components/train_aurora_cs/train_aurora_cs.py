@@ -4,8 +4,8 @@ adapters) and register the result as a model asset.
 Builds the "AuroraSmallPretrained" AuroraCS, freezes the wrapped Aurora, and trains on one-step
 prediction: for every adjacent triple of 6-hourly steps found in `era5_data`, a 2-step history
 window (the first two steps) is fed through a single forward pass and compared against the
-ground-truth third step, using `co2_data` and `sst_data` for the matching forcing values. A
-forcing with no value at a step is masked out for that example, and `--forcing-dropout` also masks
+ground-truth third step, using the forcings given with `--forcing` (see `aurora_cs.forcing`) for
+the matching values; the model is conditioned on exactly those. A forcing with no value at a step is masked out for that example, and `--forcing-dropout` also masks
 each forcing at random so the model learns to work without it. This is teacher-forced,
 single-step training - no autoregressive rollout.
 """
@@ -23,6 +23,8 @@ import torch
 import xarray as xr
 
 from aurora_cs import AuroraCS, configure_mlflow_auth, save_checkpoint
+from aurora_cs.forcing import model_config as forcing_model_config
+from aurora_cs.forcing import parse_forcing_arg, read_forcing_series
 from aurora_cs.training_checkpoint import (
     check_writable,
     load_latest_training_state,
@@ -31,12 +33,13 @@ from aurora_cs.training_checkpoint import (
     save_training_state,
 )
 
-from training_constants import CHECKPOINT, FORCING_NAMES, MODEL_CONFIG, SIX_HOURS, STATIC_VAR_MAP
+from training_constants import CHECKPOINT, MODEL_CONFIG, SIX_HOURS, STATIC_VAR_MAP
 from training_data import (
-    build_forcing_lookups,
     count_missing_forcings,
     discover_examples,
+    example_trajectory,
     find_incomplete_shards,
+    forcings_by_example,
     load_example,
     require_finite,
 )
@@ -197,8 +200,15 @@ def parse_probability(value: str) -> float:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--era5-data", required=True)
-    parser.add_argument("--co2-data", required=True)
-    parser.add_argument("--sst-data", required=True)
+    parser.add_argument(
+        "--forcing",
+        action="append",
+        type=parse_forcing_arg,
+        required=True,
+        metavar="NAME=PATH",
+        help="A forcing and the CSV of its source series; repeat for each forcing. The model "
+        "is conditioned on exactly these forcings.",
+    )
     parser.add_argument("--model-name", required=True)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -262,10 +272,8 @@ def main() -> None:
     logger.info(f"Using device: {device}")
 
     era5_data = Path(args.era5_data)
-    lookups = build_forcing_lookups(
-        pd.read_csv(args.co2_data, parse_dates=["time"]),
-        pd.read_csv(args.sst_data, parse_dates=["time"]),
-    )
+    series = read_forcing_series(args.forcing)
+    model_config = {**MODEL_CONFIG, **forcing_model_config(list(series))}
 
     cache: dict = {}
     static = xr.open_zarr(str(era5_data / "static.zarr"), chunks=None)
@@ -282,7 +290,9 @@ def main() -> None:
         f"Training history/target coverage: {examples[0] - SIX_HOURS} to "
         f"{examples[-1] + SIX_HOURS}."
     )
-    for name, missing in count_missing_forcings(lookups, FORCING_NAMES, examples).items():
+    trajectory = example_trajectory(series, examples)
+    forcings = forcings_by_example(trajectory, examples)
+    for name, missing in count_missing_forcings(trajectory).items():
         logger.info(f"Forcing '{name}' is missing for {missing} of {len(examples)} example(s).")
     problems = find_incomplete_shards(era5_data, examples)
     if problems:
@@ -293,7 +303,7 @@ def main() -> None:
         )
 
     logger.info("Building AuroraCS (AuroraSmallPretrained config) and loading its checkpoint...")
-    model = AuroraCS(**MODEL_CONFIG).to(device)
+    model = AuroraCS(**model_config).to(device)
     model.aurora.load_checkpoint(name=CHECKPOINT)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -310,7 +320,7 @@ def main() -> None:
         "num_examples": len(examples),
         "first_example": str(examples[0]),
         "last_example": str(examples[-1]),
-        "model_config": MODEL_CONFIG,
+        "model_config": model_config,
         "forcing_dropout": args.forcing_dropout,
         # Omitted for the original loss, so checkpoints made before `--loss` existed still resume.
         **({"loss": args.loss} if args.loss != "raw" else {}),
@@ -323,7 +333,7 @@ def main() -> None:
         model,
         optimizer,
         examples,
-        lambda cur_t: load_example(era5_data, cache, static, lookups, cur_t, device),
+        lambda cur_t: load_example(era5_data, cache, static, forcings, cur_t, device),
         args.epochs,
         checkpoint_dir=checkpoint_path,
         checkpoint_fs=checkpoint_fs,
@@ -335,7 +345,7 @@ def main() -> None:
     )
 
     logger.info(f"Registering trained model as '{args.model_name}'...")
-    register_model(model, MODEL_CONFIG, args.model_name)
+    register_model(model, model_config, args.model_name)
     logger.info("Done.")
 
 

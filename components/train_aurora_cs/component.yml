@@ -14,7 +14,10 @@ inputs:
     description: ERA5 archive (monthly zarr shards + statics) defining the training window.
   sst_data:
     type: uri_file
-    description: ERA5 ocean-mean SST series (CSV from fetch_sst_forcing).
+    optional: true
+    description: >-
+      ERA5 ocean-mean SST series (CSV from fetch_sst_forcing). When omitted the model is trained on
+      CO2 alone.
   co2_data:
     type: uri_file
     description: CO2 concentration series (from fetch_co2_forcing), a CSV with time/co2_ppm columns.
@@ -79,8 +82,8 @@ environment: azureml:aurora-cs-torch-env@latest
 command: >-
   python train_aurora_cs.py
   --era5-data ${{inputs.era5_data}}
-  --co2-data ${{inputs.co2_data}}
-  --sst-data ${{inputs.sst_data}}
+  --forcing co2=${{inputs.co2_data}}
+  $[[--forcing sst=${{inputs.sst_data}}]]
   --model-name ${{inputs.model_name}}
   --epochs ${{inputs.epochs}}
   --lr ${{inputs.lr}}
