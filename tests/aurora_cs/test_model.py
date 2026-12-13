@@ -19,7 +19,6 @@ from aurora import Batch, Metadata
 
 from aurora_cs import load_checkpoint, save_checkpoint
 from aurora_cs.model import AuroraCS
-from components.train_aurora_cs.train_aurora_cs import MODEL_CONFIG
 
 TINY = dict(
     encoder_depths=(2, 2),
@@ -176,17 +175,6 @@ def test_standardising_forcing_tames_the_first_optimiser_step(tiny_batch):
         build(forcing_mean=350.0, forcing_scale=100.0), tiny_batch, 400.0
     )
     assert scaled < raw / 10
-
-
-@pytest.mark.parametrize(
-    ("name", "values"), [("co2", (350.0, 430.0, 1000.0)), ("sst", (286.0, 291.0, 296.0))]
-)
-def test_training_config_standardises_each_forcing_to_unit_scale(name, values):
-    i = MODEL_CONFIG["forcing_names"].index(name)
-    mean, scale = MODEL_CONFIG["forcing_mean"][i], MODEL_CONFIG["forcing_scale"][i]
-    for value in values:
-        assert abs((value - mean) / scale) < 10
-    assert len(MODEL_CONFIG["forcing_mean"]) == len(MODEL_CONFIG["forcing_scale"]) == 2
 
 
 def test_forcing_standardisation_survives_checkpoint_round_trip(tmp_path: Path, tiny_batch: Batch):

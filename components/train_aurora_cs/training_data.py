@@ -3,7 +3,7 @@
 import json
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
@@ -13,7 +13,8 @@ import xarray as xr
 
 from aurora import Batch, Metadata
 
-from training_constants import ATMOS_VAR_MAP, FORCING_NAMES, PATCH_SIZE, SIX_HOURS, STATIC_VAR_MAP, SURF_VAR_MAP
+from aurora_cs.forcing import build_trajectory
+from training_constants import ATMOS_VAR_MAP, PATCH_SIZE, SIX_HOURS, STATIC_VAR_MAP, SURF_VAR_MAP
 
 
 def open_month(era5_data: Path, cache: dict, year: int, month: int) -> xr.Dataset:
@@ -41,57 +42,25 @@ def discover_times(era5_data: Path, cache: dict) -> list[pd.Timestamp]:
     return sorted(times)
 
 
-ForcingLookup = Callable[[pd.Timestamp], float | None]
-"""Maps a timestamp to a forcing value, or None where the source has no value for it."""
+ExampleForcings = dict[pd.Timestamp, tuple[torch.Tensor, torch.Tensor]]
+"""Forcing vector and presence mask for the target step of each example, keyed by `cur_t`."""
 
 
-def monthly_lookup(series: pd.DataFrame, column: str) -> ForcingLookup:
-    """Lookup of a monthly series by calendar month; months absent from it have no value."""
-    by_month: dict[tuple[int, int], float] = {}
-    for when, value in zip(series["time"], series[column]):
-        by_month.setdefault((when.year, when.month), float(value))
-    return lambda when: by_month.get((when.year, when.month))
+def example_trajectory(series: Mapping[str, pd.DataFrame], examples: list[pd.Timestamp]) -> dict:
+    """The forcing trajectory over the target step of each example, as for a rollout."""
+    return build_trajectory(series, [cur_t + SIX_HOURS for cur_t in examples])
 
 
-def exact_lookup(series: pd.DataFrame, column: str) -> ForcingLookup:
-    """Lookup of a sub-monthly series by exact timestamp; other timestamps have no value."""
-    by_time = dict(zip(series["time"], series[column].astype(float)))
-    return lambda when: by_time.get(when)
+def forcings_by_example(trajectory: dict, examples: list[pd.Timestamp]) -> ExampleForcings:
+    """Index the rows of `example_trajectory`'s result by the example they belong to."""
+    rows = zip(trajectory["values"], trajectory["mask"], strict=True)
+    return dict(zip(examples, rows, strict=True))
 
 
-def build_forcing_lookups(co2: pd.DataFrame, sst: pd.DataFrame) -> dict[str, ForcingLookup]:
-    """Lookups for every forcing in `FORCING_NAMES`, keyed by name."""
-    return {
-        "co2": monthly_lookup(co2, "co2_ppm"),
-        "sst": exact_lookup(sst, "sst_k"),
-    }
-
-
-def forcing_at(
-    lookups: dict[str, ForcingLookup], names: tuple[str, ...], when: pd.Timestamp
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The forcing vector at `when`, ordered as `names`, and a bool mask of which are present.
-
-    A forcing with no finite value at `when` is absent (masked, value 0) rather than an error.
-    """
-    values = [lookups[name](when) for name in names]
-    present = [v is not None and math.isfinite(v) for v in values]
-    return (
-        torch.tensor([v if ok else 0.0 for v, ok in zip(values, present)], dtype=torch.float32),
-        torch.tensor(present, dtype=torch.bool),
-    )
-
-
-def count_missing_forcings(
-    lookups: dict[str, ForcingLookup], names: tuple[str, ...], examples: list[pd.Timestamp]
-) -> dict[str, int]:
-    """For each forcing, how many `examples` have no value at their target step."""
-    counts = dict.fromkeys(names, 0)
-    for cur_t in examples:
-        _, present = forcing_at(lookups, names, cur_t + SIX_HOURS)
-        for name, ok in zip(names, present.tolist()):
-            counts[name] += not ok
-    return counts
+def count_missing_forcings(trajectory: dict) -> dict[str, int]:
+    """For each forcing, how many steps of `trajectory` have no value."""
+    missing = (~trajectory["mask"]).sum(dim=0).tolist()
+    return dict(zip(trajectory["names"], missing, strict=True))
 
 
 def build_batch(era5_data: Path, cache: dict, static: xr.Dataset, when: pd.Timestamp) -> Batch:
@@ -195,7 +164,7 @@ def load_example(
     era5_data: Path,
     cache: dict,
     static: xr.Dataset,
-    lookups: dict[str, ForcingLookup],
+    forcings: ExampleForcings,
     cur_t: pd.Timestamp,
     device: torch.device,
 ) -> tuple[Batch, torch.Tensor, torch.Tensor, dict]:
@@ -208,7 +177,7 @@ def load_example(
         for name, value in variables.items():
             require_finite(value, f"input.{group}.{name}, history ending {cur_t}")
     target = load_target(era5_data, cache, next_t, batch.metadata.lat.shape[0])
-    forcing, mask = forcing_at(lookups, FORCING_NAMES, next_t)
+    forcing, mask = forcings[cur_t]
     return batch, forcing.to(device), mask.to(device), target
 
 
