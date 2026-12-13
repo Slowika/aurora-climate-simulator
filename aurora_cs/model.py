@@ -161,6 +161,7 @@ class AuroraCS(nn.Module):
             nn.init.zeros_(head.bias)
 
     def _per_forcing(self, name: str, value: float | Sequence[float]) -> tuple[float, ...]:
+        """Broadcast a float, or validate a sequence, to one value per forcing."""
         if isinstance(value, (int, float)):
             return (float(value),) * self.num_forcings
         value = tuple(float(v) for v in value)
@@ -171,7 +172,7 @@ class AuroraCS(nn.Module):
         return value
 
     def _as_batched(
-        self, name: str, value: torch.Tensor, batch_size: int, dtype: torch.dtype
+        self, name: str, value: torch.Tensor | float, batch_size: int, dtype: torch.dtype
     ) -> torch.Tensor:
         """Coerce a `(F,)` or `(batch, F)` input to `(batch, F)`."""
         value = torch.as_tensor(value, dtype=dtype, device=self._mean.device)
