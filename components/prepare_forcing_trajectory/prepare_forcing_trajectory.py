@@ -1,8 +1,14 @@
-"""Pipeline component: build the CO2 forcing trajectory for a rollout.
+"""Pipeline component: build the forcing trajectory for a rollout.
 
-Looks up the input4MIPs-derived monthly CO2 concentration for each 6-hourly step of the
-rollout (repeating the month's value across its steps, no interpolation), and saves the
-result as a 1-D tensor.
+Looks up, for each 6-hourly step of the rollout, every forcing it is given a source series for
+(see `aurora_cs.forcing` for the forcings, their lookup and the trajectory format):
+
+- `co2`: the input4MIPs-derived monthly CO2 concentration (ppm), repeating the month's value
+  across its steps, no interpolation.
+- `sst`: the ERA5 global ocean-mean sea surface temperature (K) at exactly that step.
+
+Forcings are optional (a CO2-only model needs no SST), and a step a series does not cover is
+masked out as missing rather than approximated. The result is saved with `torch.save`.
 """
 
 import argparse
@@ -12,22 +18,29 @@ from pathlib import Path
 import pandas as pd
 import torch
 
+from aurora_cs.forcing import build_trajectory, parse_forcing_arg, read_forcing_series
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+SIX_HOURS = pd.Timedelta(hours=6)
 
-def co2_ppm_for(co2: pd.DataFrame, when: pd.Timestamp) -> float:
-    """Look up the monthly-mean CO2 ppm for `when`, falling back to the nearest month."""
-    exact = co2[(co2["time"].dt.year == when.year) & (co2["time"].dt.month == when.month)]
-    if len(exact):
-        return float(exact["co2_ppm"].iloc[0])
-    idx = (co2["time"] - when).abs().idxmin()
-    return float(co2.loc[idx, "co2_ppm"])
+
+def step_times(start_time: pd.Timestamp, num_steps: int) -> list[pd.Timestamp]:
+    """The `num_steps` 6-hourly times after `start_time`, the time of the last initial-condition step."""
+    return [start_time + (i + 1) * SIX_HOURS for i in range(num_steps)]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--co2-data", required=True)
+    parser.add_argument(
+        "--forcing",
+        action="append",
+        type=parse_forcing_arg,
+        required=True,
+        metavar="NAME=PATH",
+        help="A forcing and the CSV of its source series; repeat for each forcing.",
+    )
     parser.add_argument("--start-time", required=True)
     parser.add_argument("--num-steps", required=True, type=int)
     parser.add_argument("--forcing-trajectory", required=True)
@@ -35,17 +48,20 @@ def main() -> None:
 
     logger.info(
         f"Preparing {args.num_steps}-step forcing trajectory from {args.start_time} "
-        f"using {args.co2_data}..."
+        f"using {', '.join(f'{name}={path}' for name, path in args.forcing)}..."
     )
-    co2 = pd.read_csv(args.co2_data, parse_dates=["time"])
-    start_time = pd.Timestamp(args.start_time)
-    step_times = [start_time + (i + 1) * pd.Timedelta(hours=6) for i in range(args.num_steps)]
-    forcing = torch.tensor([co2_ppm_for(co2, when) for when in step_times], dtype=torch.float32)
+    series = read_forcing_series(args.forcing)
+    times = step_times(pd.Timestamp(args.start_time), args.num_steps)
+    trajectory = build_trajectory(series, times)
 
     out_path = Path(args.forcing_trajectory)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(forcing, out_path)
-    logger.info(f"Wrote {len(forcing)}-step forcing trajectory -> {out_path}")
+    torch.save(trajectory, out_path)
+    missing = dict(zip(trajectory["names"], (~trajectory["mask"]).sum(dim=0).tolist()))
+    logger.info(
+        f"Wrote {args.num_steps}-step forcing trajectory {trajectory['names']} -> {out_path}; "
+        f"missing steps per forcing: {missing}"
+    )
 
 
 if __name__ == "__main__":

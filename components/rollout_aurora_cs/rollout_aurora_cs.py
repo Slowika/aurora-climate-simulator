@@ -1,7 +1,7 @@
 """Pipeline component: run the AuroraCS autoregressive rollout.
 
 Loads a registered AuroraCS model and an initial condition, then steps the model forward
-`num_steps` times conditioned on a CO2 forcing trajectory, logging rollout progress to MLflow.
+`num_steps` times conditioned on a forcing trajectory, logging rollout progress to MLflow.
 
 Every step's prediction is written as NetCDF to `<prefix>/<YYYYmmddTHHMMSS>.nc` on the workspace
 blob datastore (named after the time the prediction refers to), and the folder is registered as a
@@ -20,6 +20,7 @@ from azure.ai.ml.constants import AssetTypes
 from tqdm import tqdm
 
 from aurora_cs import configure_mlflow_auth, load_checkpoint
+from aurora_cs.forcing import metric_name, select_forcing
 from data.azure_ml import get_blob_filesystem, get_ml_client, next_version, register_data_asset
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
@@ -78,14 +79,11 @@ def main() -> None:
     batch = torch.load(
         Path(args.initial_condition) / "batch.pt", map_location=device, weights_only=False
     )
-    # Expected contract with `prepare_forcing_trajectory`: a single `torch.save`d 1-D tensor
-    # of per-step forcing values, at `args.forcing_trajectory`.
-    forcing = torch.load(args.forcing_trajectory, map_location=device, weights_only=True)
-    if forcing.shape[0] < args.num_steps:
-        raise ValueError(
-            f"Forcing trajectory has {forcing.shape[0]} value(s) but num_steps is {args.num_steps}; "
-            "it needs at least one value per rollout step."
-        )
+    # Expected contract with `prepare_forcing_trajectory`: a single `torch.save`d dict with
+    # `names` (list of str), `values` (steps, F) floats and `mask` (steps, F) bools, at
+    # `args.forcing_trajectory`.
+    trajectory = torch.load(args.forcing_trajectory, map_location=device, weights_only=True)
+    forcing, forcing_mask = select_forcing(trajectory, model.forcing_names, args.num_steps)
 
     prefix = args.prefix.strip("/")
     identity = args.managed_identity_client_id or None
@@ -96,12 +94,14 @@ def main() -> None:
     pbar = tqdm(range(args.num_steps), desc="Rolling out")
     with torch.no_grad():
         for step in pbar:
-            pred = model(batch, forcing=forcing[step].item())
+            pred = model(batch, forcing=forcing[step], forcing_mask=forcing_mask[step])
             mean_abs_surf = torch.stack([v.abs().mean() for v in pred.surf_vars.values()]).mean()
             date = pred.metadata.time[0]
             rollout_step = pred.metadata.rollout_step
             pbar.set_postfix(date=str(date), rollout_step=rollout_step)
-            mlflow.log_metric("forcing_co2_ppm", forcing[step].item(), step=step)
+            for i, name in enumerate(model.forcing_names):
+                if forcing_mask[step, i]:
+                    mlflow.log_metric(metric_name(name), forcing[step, i].item(), step=step)
             mlflow.log_metric("mean_abs_surf", mean_abs_surf.item(), step=step)
             mlflow.log_metric("rollout_step", rollout_step, step=step)
             with tempfile.TemporaryDirectory() as tmp:
