@@ -43,6 +43,14 @@ inputs:
   workspace_name: <WORKSPACE_NAME>
   managed_identity_client_id: <MANAGED_IDENTITY_CLIENT_ID>
 
+# The intermediate artefacts are exposed as pipeline outputs, so the rollout inputs can be
+# inspected or reused after the run.
+outputs:
+  initial_condition:
+    type: uri_folder
+  forcing_trajectory:
+    type: uri_file
+
 jobs:
   prepare_initial_condition:
     type: command
@@ -52,6 +60,8 @@ jobs:
     inputs:
       era5_data: ${{parent.inputs.era5_data}}
       start_time: ${{parent.inputs.start_time}}
+    outputs:
+      initial_condition: ${{parent.outputs.initial_condition}}
 
   prepare_forcing_trajectory:
     type: command
@@ -63,6 +73,8 @@ jobs:
       sst_data: ${{parent.inputs.sst_data}}
       start_time: ${{parent.inputs.start_time}}
       num_steps: ${{parent.inputs.num_steps}}
+    outputs:
+      forcing_trajectory: ${{parent.outputs.forcing_trajectory}}
 
   rollout_aurora_cs:
     type: command

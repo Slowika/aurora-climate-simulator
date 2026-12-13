@@ -20,6 +20,7 @@ from azure.ai.ml.constants import AssetTypes
 from tqdm import tqdm
 
 from aurora_cs import configure_mlflow_auth, load_checkpoint
+from aurora_cs.forcing import metric_name, select_forcing
 from data.azure_ml import get_blob_filesystem, get_ml_client, next_version, register_data_asset
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
@@ -43,41 +44,6 @@ def advance(batch, pred):
         if k in batch.atmos_vars
     }
     return replace(pred, surf_vars=new_surf, atmos_vars=new_atmos)
-
-
-FORCING_METRIC_NAMES = {"co2": "forcing_co2_ppm", "sst": "forcing_sst_k"}
-"""MLflow metric names of known forcings; others are logged as `forcing_<name>`."""
-
-
-def select_forcing(
-    trajectory: dict, names: tuple[str, ...], num_steps: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pick the model's forcing columns out of a trajectory, in the model's order.
-
-    The trajectory may hold more forcings than the model uses (e.g., SST for a CO2-only
-    model); the extra columns are ignored.
-
-    Raises
-    ------
-    ValueError
-        If the model needs a forcing the trajectory lacks, or the trajectory is shorter
-        than `num_steps`.
-    """
-    available = list(trajectory["names"])
-    missing = [name for name in names if name not in available]
-    if missing:
-        raise ValueError(
-            f"Forcing trajectory has {available} but the model needs {list(names)}; "
-            f"missing: {missing}."
-        )
-    columns = [available.index(name) for name in names]
-    values, mask = trajectory["values"][:, columns], trajectory["mask"][:, columns]
-    if values.shape[0] < num_steps:
-        raise ValueError(
-            f"Forcing trajectory has {values.shape[0]} step(s) but num_steps is {num_steps}; "
-            "it needs at least one step per rollout step."
-        )
-    return values, mask
 
 
 def main() -> None:
@@ -135,8 +101,7 @@ def main() -> None:
             pbar.set_postfix(date=str(date), rollout_step=rollout_step)
             for i, name in enumerate(model.forcing_names):
                 if forcing_mask[step, i]:
-                    metric = FORCING_METRIC_NAMES.get(name, f"forcing_{name}")
-                    mlflow.log_metric(metric, forcing[step, i].item(), step=step)
+                    mlflow.log_metric(metric_name(name), forcing[step, i].item(), step=step)
             mlflow.log_metric("mean_abs_surf", mean_abs_surf.item(), step=step)
             mlflow.log_metric("rollout_step", rollout_step, step=step)
             with tempfile.TemporaryDirectory() as tmp:

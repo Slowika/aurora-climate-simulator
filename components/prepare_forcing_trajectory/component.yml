@@ -25,11 +25,14 @@ outputs:
     type: uri_file
     description: Per-step forcing trajectory, a torch-saved dict of names, values (steps, F) and mask (steps, F).
 code: .
+# The forcing lookup and trajectory format live in the `aurora_cs` package.
+additional_includes:
+  - ../../aurora_cs
 environment: azureml:aurora-cs-torch-env@latest
 command: >-
   python prepare_forcing_trajectory.py
-  --co2-data ${{inputs.co2_data}}
-  $[[--sst-data ${{inputs.sst_data}}]]
+  --forcing co2=${{inputs.co2_data}}
+  $[[--forcing sst=${{inputs.sst_data}}]]
   --start-time ${{inputs.start_time}}
   --num-steps ${{inputs.num_steps}}
   --forcing-trajectory ${{outputs.forcing_trajectory}}
