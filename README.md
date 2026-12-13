@@ -18,7 +18,7 @@ and training and rollout as pipelines.
 
 ```
 aurora-climate-simulator/
-├── aurora_cs/                      The `aurora_cs` model package
+├── aurora_cs/                      The `aurora_cs` model package, including the forcing registry (`forcing.py`)
 ├── components/                     Azure ML component definitions
 |   ├── evaluate_rollout/           Rollout prediction evaluation
 |   ├── prepare_forcing_trajectory/ Rollout forcing trajectory preparation
@@ -188,10 +188,10 @@ az ml job create -f jobs/train_aurora_cs_job.yml --set name=train-aurora-cs-2020
 `jobs/rollout_pipeline_job.yml` can be run as often as you like.
 Its inputs are the ERA5, CO2 and SST data assets, the registered model as `<name>/<version>`, a
 start time and a number of steps.
-The start time must lie inside the fetched ERA5 range, and the CO2 series must cover the rollout
-window.
-The SST series is ERA5, so it only covers the past: a rollout step it does not cover has SST
-masked out as missing.
+The start time must lie inside the fetched ERA5 range.
+A rollout step that a forcing series does not cover has that forcing masked out as missing, never
+approximated; the CO2 series should still cover the rollout window.
+The SST series is ERA5, so it only covers the past.
 A model trained on CO2 alone ignores the SST asset, but a model trained with SST needs it.
 
 ```bash
@@ -209,7 +209,8 @@ az ml job create -f jobs/rollout_pipeline_job.yml --set name=rollout-aurora-cs-2
 ```
 
 The pipeline runs four components.
-The two prepare steps are independent and feed the rollout:
+The two prepare steps are independent and feed the rollout, and their outputs are also exposed as
+pipeline outputs (`initial_condition`, `forcing_trajectory`):
 
 - `prepare_initial_condition` takes the ERA5 asset and the start time.
   It writes `batch.pt`, an `aurora.Batch` holding the two-step history window (the start time and
@@ -218,8 +219,10 @@ The two prepare steps are independent and feed the rollout:
   itself, but passed by the pipeline), the start time and the number of steps.
   It writes a dict with the forcing `names`, a `(steps, F)` tensor of `values` and a `(steps, F)`
   boolean `mask` (True where present). CO2 (ppm) repeats the monthly value without interpolation.
-  SST (K), if given, is matched to the exact 6-hourly step; a step it does not cover is masked as
-  missing rather than approximated.
+  SST (K), if given, is matched to the exact 6-hourly step.
+  The forcings, how each is looked up and the trajectory format are defined once, in
+  `aurora_cs/forcing.py`, which the rollout (and later training) shares; adding a forcing means
+  adding an entry there.
 - `rollout_aurora_cs` takes both outputs and the registered model.
   At each step the model predicts the next 6 hours conditioned on that step's forcings (the
   columns named by the model's `forcing_names`, with the mask), and the prediction is fed back in
