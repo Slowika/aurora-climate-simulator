@@ -227,8 +227,10 @@ The two prepare steps are independent and feed the rollout:
    How the baseline is run and passed to `evaluate_rollout` is not decided yet.
    The current pipeline structure may change, for example by splitting rollout and evaluation into
    separate pipelines.
-2. The AuroraCS conditioning network will accept a vector of forcing variables instead of CO2
-   alone, with sea surface temperature (SST) the first addition.
+2. The AuroraCS model now accepts a vector of scalar forcings (`forcing_names`), and can ignore
+   some of them, either statically (`active_forcings`) or per call (`forcing_mask`).
+   The training, rollout and data pipeline still only supply CO2.
+   Adding sea surface temperature (SST) there, including handling missing data, is still to do.
 3. Continuous integration (CI) will be added.
    There is currently no CI at all, so the unit tests only run when someone runs them by hand.
    CI will run them on both CPU and GPU runners.

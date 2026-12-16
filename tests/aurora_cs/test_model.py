@@ -1,4 +1,6 @@
-"""Zero-init identity check for `AuroraCS`.
+"""Tests for `AuroraCS`: zero-init identity, forcing conditioning, and forcing masking.
+
+Zero-init identity check for `AuroraCS`.
 
 At construction, every per-block adapter head is zero-initialised, so the adapters
 `AuroraCS.forward` builds are all-zero `Swin3DBlockAdapter`s. Per the upstream fork's own
@@ -8,6 +10,8 @@ forcing value.
 """
 
 from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
 
 import pytest
 import torch
@@ -181,18 +185,195 @@ def test_training_config_standardises_co2_to_unit_scale():
     assert MODEL_CONFIG["forcing_scale"] > 1
 
 
-def test_forcing_standardisation_survives_checkpoint_round_trip(tmp_path, tiny_batch):
+def test_forcing_standardisation_survives_checkpoint_round_trip(tmp_path: Path, tiny_batch: Batch):
+    """Single-forcing mean/scale survive a checkpoint round trip and give identical outputs."""
     config = dict(TINY, forcing_mean=350.0, forcing_scale=100.0)
     model = AuroraCS(**config)
     for head in model.block_heads:
         torch.nn.init.normal_(head.weight, std=0.5)
     save_checkpoint(model, config, tmp_path)
     loaded = load_checkpoint(tmp_path)
-    assert (loaded.forcing_mean, loaded.forcing_scale) == (350.0, 100.0)
+    assert (loaded.forcing_mean, loaded.forcing_scale) == ((350.0,), (100.0,))
     with torch.no_grad():
         assert _max_abs_diff(model.eval()(tiny_batch, forcing=420.0), loaded(tiny_batch, forcing=420.0)) == 0.0
 
 
 def test_defaults_leave_existing_checkpoints_unchanged():
+    """Default config is a single, unstandardised `co2` forcing."""
     model = AuroraCS(**TINY)
-    assert (model.forcing_mean, model.forcing_scale) == (0.0, 1.0)
+    assert (model.forcing_mean, model.forcing_scale) == ((0.0,), (1.0,))
+    assert model.forcing_names == ("co2",)
+
+
+TWO = {
+    **TINY,
+    "forcing_names": ("co2", "sst"),
+    "forcing_mean": (350.0, 290.0),
+    "forcing_scale": (100.0, 10.0),
+}
+
+
+def _randomised(model: AuroraCS) -> AuroraCS:
+    """Make a tiny model whose conditioning pathway has a visible effect."""
+    with torch.no_grad():
+        for name, param in model.aurora.named_parameters():
+            if "ln_modulation" in name and param.dim() == 2:
+                torch.nn.init.normal_(param, std=0.1)
+        for head in model.block_heads:
+            torch.nn.init.normal_(head.weight, std=0.5)
+            torch.nn.init.normal_(head.bias, std=0.5)
+    return model.eval()
+
+
+@pytest.fixture
+def two_forcing_model() -> AuroraCS:
+    """A tiny `AuroraCS` with `co2` and `sst` forcings and a non-trivial conditioning pathway."""
+    torch.manual_seed(0)
+    return _randomised(AuroraCS(**TWO))
+
+
+def _run(model: AuroraCS, batch: Batch, *args: Any, **kwargs: Any) -> Batch:
+    """Call `model` on `batch` without gradients."""
+    with torch.no_grad():
+        return model(batch, *args, **kwargs)
+
+
+@pytest.mark.parametrize("mask", [None, [True, False], [False, False]])
+def test_zero_init_is_a_no_op_for_multiple_forcings(tiny_batch: Batch, mask: Optional[list[bool]]):
+    """Zero-initialised adapters match the plain Aurora whatever the forcing mask."""
+    torch.manual_seed(0)
+    model = AuroraCS(**TWO).eval()
+    forcing = torch.tensor([417.0, 291.0])
+    mask = None if mask is None else torch.tensor(mask)
+    with torch.no_grad():
+        baseline = model.aurora(tiny_batch)
+    pred = _run(model, tiny_batch, forcing, forcing_mask=mask)
+    assert _max_abs_diff(pred, baseline) == 0.0
+
+
+def test_each_forcing_changes_the_output(two_forcing_model: AuroraCS, tiny_batch: Batch):
+    """Changing either forcing on its own changes the prediction."""
+    base = _run(two_forcing_model, tiny_batch, torch.tensor([400.0, 290.0]))
+    co2 = _run(two_forcing_model, tiny_batch, torch.tensor([500.0, 290.0]))
+    sst = _run(two_forcing_model, tiny_batch, torch.tensor([400.0, 295.0]))
+    assert _max_abs_diff(base, co2) > 1e-4
+    assert _max_abs_diff(base, sst) > 1e-4
+
+
+def test_masked_forcing_has_no_effect_but_masking_does(
+    two_forcing_model: AuroraCS, tiny_batch: Batch
+):
+    """A masked forcing's value (even NaN) is irrelevant, but masking differs from the mean."""
+    mask = torch.tensor([True, False])
+    a = _run(two_forcing_model, tiny_batch, torch.tensor([400.0, 290.0]), forcing_mask=mask)
+    b = _run(two_forcing_model, tiny_batch, torch.tensor([400.0, -1e9]), forcing_mask=mask)
+    nan = _run(two_forcing_model, tiny_batch, torch.tensor([400.0, float("nan")]), forcing_mask=mask)
+    full = _run(two_forcing_model, tiny_batch, torch.tensor([400.0, 290.0]))
+    assert _max_abs_diff(a, b) == 0.0
+    assert _max_abs_diff(a, nan) == 0.0
+    assert all(torch.isfinite(x).all() for x in _surf_atmos(nan))
+    assert _max_abs_diff(a, full) > 1e-4, "an absent forcing must differ from one at its mean"
+
+
+def test_static_active_forcings_match_a_per_call_mask(tiny_batch: Batch):
+    """`active_forcings` equals masking per call, and cannot be re-enabled by a call's mask."""
+    torch.manual_seed(0)
+    full = _randomised(AuroraCS(**TWO))
+    subset = AuroraCS(**TWO, active_forcings=("co2",))
+    subset.load_state_dict(full.state_dict())
+    forcing = torch.tensor([400.0, 295.0])
+    expected = _run(full, tiny_batch, forcing, forcing_mask=torch.tensor([True, False]))
+    assert _max_abs_diff(_run(subset, tiny_batch, forcing), expected) == 0.0
+    # Cannot be re-enabled per call.
+    override = _run(subset, tiny_batch, forcing, forcing_mask=torch.tensor([True, True]))
+    assert _max_abs_diff(override, expected) == 0.0
+
+
+def test_per_sample_forcing_and_mask(two_forcing_model: AuroraCS, tiny_batch: Batch):
+    """A `(batch, F)` forcing and mask give each sample the same result as a single-sample call."""
+    batch2 = Batch(
+        surf_vars={k: v.repeat(2, 1, 1, 1) for k, v in tiny_batch.surf_vars.items()},
+        static_vars=tiny_batch.static_vars,
+        atmos_vars={k: v.repeat(2, 1, 1, 1, 1) for k, v in tiny_batch.atmos_vars.items()},
+        metadata=Metadata(
+            lat=tiny_batch.metadata.lat,
+            lon=tiny_batch.metadata.lon,
+            time=tiny_batch.metadata.time * 2,
+            atmos_levels=tiny_batch.metadata.atmos_levels,
+        ),
+    )
+    forcing = torch.tensor([[400.0, 290.0], [450.0, 300.0]])
+    mask = torch.tensor([[True, True], [True, False]])
+    pred = _run(two_forcing_model, batch2, forcing, forcing_mask=mask)
+    for i in range(2):
+        single = _run(two_forcing_model, tiny_batch, forcing[i], forcing_mask=mask[i])
+        for a, b in zip(_surf_atmos(pred), _surf_atmos(single)):
+            assert torch.allclose(a[i : i + 1], b, atol=1e-5)
+
+
+def test_non_finite_forcing_in_use_raises(two_forcing_model: AuroraCS, tiny_batch: Batch):
+    """A NaN in an unmasked forcing is rejected rather than silently propagated."""
+    with pytest.raises(ValueError, match="Non-finite"):
+        two_forcing_model(tiny_batch, torch.tensor([400.0, float("nan")]))
+
+
+@pytest.mark.parametrize(
+    "forcing, mask",
+    [
+        (torch.zeros(3), None),
+        (torch.zeros(3, 2), None),
+        (400.0, None),
+        (torch.zeros(2), torch.ones(3, dtype=torch.bool)),
+    ],
+)
+def test_bad_shapes_raise(
+    two_forcing_model: AuroraCS,
+    tiny_batch: Batch,
+    forcing: torch.Tensor | float,
+    mask: Optional[torch.Tensor],
+):
+    """Forcings or masks with the wrong shape raise a `ValueError`."""
+    with pytest.raises(ValueError):
+        two_forcing_model(tiny_batch, forcing, forcing_mask=mask)
+
+
+def test_scalar_forcing_still_works_for_one_forcing(tiny_model: AuroraCS, tiny_batch: Batch):
+    """With a single forcing, a float behaves like a one-element tensor."""
+    a = _run(tiny_model, tiny_batch, 417.0)
+    b = _run(tiny_model, tiny_batch, torch.tensor([417.0]))
+    assert _max_abs_diff(a, b) == 0.0
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"forcing_names": ()},
+        {"forcing_names": ("co2", "co2")},
+        {"forcing_names": ("co2", "sst"), "forcing_mean": (0.0,)},
+        {"forcing_names": ("co2", "sst"), "forcing_scale": (1.0, 0.0)},
+        {"active_forcings": ("sst",)},
+    ],
+)
+def test_invalid_forcing_config_raises(kwargs: dict[str, Any]):
+    """Empty/duplicate names, mismatched mean/scale, zero scale and unknown actives are rejected."""
+    with pytest.raises(ValueError):
+        AuroraCS(**TINY, **kwargs)
+
+
+def test_scalar_mean_and_scale_broadcast():
+    """A float `forcing_mean`/`forcing_scale` is applied to every forcing."""
+    model = AuroraCS(**TINY, forcing_names=("co2", "sst"), forcing_mean=1.0, forcing_scale=2.0)
+    assert (model.forcing_mean, model.forcing_scale) == ((1.0, 1.0), (2.0, 2.0))
+
+
+def test_multi_forcing_config_survives_checkpoint_round_trip(tmp_path: Path, tiny_batch: Batch):
+    """Names, standardisation and active forcings survive a checkpoint round trip."""
+    config = {**TWO, "active_forcings": ("co2", "sst")}
+    model = _randomised(AuroraCS(**config))
+    save_checkpoint(model, config, tmp_path)
+    loaded = load_checkpoint(tmp_path).eval()
+    assert loaded.forcing_names == ("co2", "sst")
+    assert loaded.forcing_mean == (350.0, 290.0)
+    forcing, mask = torch.tensor([420.0, 292.0]), torch.tensor([True, False])
+    expected = _run(model, tiny_batch, forcing, forcing_mask=mask)
+    assert _max_abs_diff(expected, _run(loaded, tiny_batch, forcing, forcing_mask=mask)) == 0.0
