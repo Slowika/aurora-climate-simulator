@@ -4,13 +4,13 @@ Aurora-CS is a forcing-conditioned climate emulator built on
 [Aurora](https://github.com/microsoft/aurora).
 The aim is to use Aurora for long-term climate simulations, while taking into account the variables
 that matter for long-term climate prediction.
-CO2 and sea surface temperature (SST) are supported today, as a vector of scalar forcings
-(`forcing_names`).
+CO2, log(CO2) and sea surface temperature (SST) are supported today, as a vector of scalar
+forcings (`forcing_names`).
 The model can ignore some of them, either statically (`active_forcings`) or per call
 (`forcing_mask`).
 The pretrained Aurora weights stay frozen.
 A small forcing encoder and per-block, zero-initialised AdaLN-Zero adapters learn to condition the
-forecast on the forcings (atmospheric CO2 and SST).
+forecast on the forcings (atmospheric CO2, log(CO2) and SST).
 The result is a 6-hourly autoregressive rollout under chosen forcing trajectories.
 
 This repo is the canonical implementation of the AuroraCS model (the `aurora_cs` package).
@@ -143,8 +143,10 @@ Filtering does not fetch missing ERA5 data: the asset must already contain the r
 months, and missing/gapped examples are skipped.
 For multi-year training, increase `limits.timeout` from its two-hour default.
 
-The model is conditioned on the forcings it is given data for: CO2 (`inputs.co2_data`, required) and
-SST (`inputs.sst_data`, optional; leave it out, here and in the job, to train on CO2 alone).
+The model is conditioned on the forcings it is given data for: CO2 and log(CO2) (both required,
+both from `inputs.co2_data`; `log_co2` is included automatically, reading `co2`'s own series
+again through a `log` transform, with no separate input) and SST (`inputs.sst_data`, optional;
+leave it out, here and in the job, to train on CO2 alone).
 The forcings are looked up exactly as for a rollout, through `aurora_cs/forcing.py`.
 A forcing with no value for an example's target step is masked out for that example rather than
 failing the run: CO2 is matched by calendar month and SST by exact 6-hourly timestamp, so a CSV
@@ -153,7 +155,8 @@ Training logs how many examples are missing each forcing.
 `inputs.forcing_dropout` (default 0.1, 0 disables) additionally masks each forcing at random,
 independently per example, so the model also learns to work without it.
 The drop is seeded by epoch and example, so resumed runs repeat it exactly.
-Checkpoints from before the SST forcing existed do not load into this model and need retraining.
+Checkpoints from before the SST forcing (or the `log_co2` forcing) existed do not load into this
+model and need retraining.
 
 Training writes resumable checkpoints (trainable weights, optimiser state and position in the
 epoch) every `checkpoint_every` steps, keeping the newest two. They go straight to blob storage
@@ -206,7 +209,8 @@ Its inputs are the ERA5, CO2 and SST data assets, the registered model as `<name
 start time and a number of steps.
 The start time must lie inside the fetched ERA5 range.
 A rollout step that a forcing series does not cover has that forcing masked out as missing, never
-approximated; the CO2 series should still cover the rollout window.
+approximated; the CO2 series should still cover the rollout window (it is also read again, with a
+`log` transform, for the `log_co2` forcing).
 The SST series is ERA5, so it only covers the past.
 A model trained on CO2 alone ignores the SST asset, but a model trained with SST needs it.
 
@@ -234,7 +238,8 @@ pipeline outputs (`initial_condition`, `forcing_trajectory`):
 - `prepare_forcing_trajectory` takes the CO2 asset, the SST asset (optional for the component
   itself, but passed by the pipeline), the start time and the number of steps.
   It writes a dict with the forcing `names`, a `(steps, F)` tensor of `values` and a `(steps, F)`
-  boolean `mask` (True where present). CO2 (ppm) repeats the monthly value without interpolation.
+  boolean `mask` (True where present). CO2 (ppm) repeats the monthly value without interpolation;
+  `log_co2` reads the same CO2 series through a `log` transform.
   SST (K), if given, is matched to the exact 6-hourly step.
   The forcings, how each is looked up and the trajectory format are defined once, in
   `aurora_cs/forcing.py`, which training and the rollout share; adding a forcing means

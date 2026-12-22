@@ -3,11 +3,15 @@ name: prepare_forcing_trajectory
 version: 1
 display_name: Prepare forcing trajectory
 type: command
-description: Build the per-step forcing trajectory (CO2 and, optionally, SST) for a rollout window.
+description: >-
+  Build the per-step forcing trajectory (CO2, log(CO2) and, optionally, SST) for a rollout
+  window.
 inputs:
   co2_data:
     type: uri_file
-    description: CO2 forcing series (input4MIPs-derived CSV).
+    description: >-
+      CO2 forcing series (input4MIPs-derived CSV). Also used to condition on log(CO2 ppm)
+      (forcing `log_co2`), always included alongside raw CO2.
   sst_data:
     type: uri_file
     optional: true

@@ -20,7 +20,9 @@ inputs:
       CO2 alone.
   co2_data:
     type: uri_file
-    description: CO2 concentration series (from fetch_co2_forcing), a CSV with time/co2_ppm columns.
+    description: >-
+      CO2 concentration series (from fetch_co2_forcing), a CSV with time/co2_ppm columns. Also
+      used to condition on log(CO2 ppm) (forcing `log_co2`), always trained alongside raw CO2.
   model_name:
     type: string
     description: Name to register the trained AuroraCS model under.

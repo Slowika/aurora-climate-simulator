@@ -1,5 +1,6 @@
 """Tests for the `prepare_forcing_trajectory` component."""
 
+import math
 import sys
 
 import pandas as pd
@@ -44,8 +45,10 @@ def test_co2_only_trajectory(monkeypatch, tmp_path, csvs) -> None:
 
     trajectory = run(monkeypatch, tmp_path, f"co2={co2}")
 
-    assert trajectory["names"] == ["co2"]
+    # `log_co2` is included automatically alongside `co2` (same series, no separate --forcing).
+    assert trajectory["names"] == ["co2", "log_co2"]
     assert trajectory["values"][:, 0].tolist() == [411.0] * 3
+    assert trajectory["values"][:, 1].tolist() == pytest.approx([math.log(411.0)] * 3)
     assert trajectory["mask"].all()
 
 
@@ -54,7 +57,7 @@ def test_sst_is_added_as_a_masked_column(monkeypatch, tmp_path, csvs) -> None:
 
     trajectory = run(monkeypatch, tmp_path, f"co2={co2}", f"sst={sst}")
 
-    assert trajectory["names"] == ["co2", "sst"]
+    assert trajectory["names"] == ["co2", "sst", "log_co2"]
     assert trajectory["mask"][:, 1].tolist() == [True, False, True]
 
 

@@ -2,8 +2,7 @@
 
 One registry (`FORCINGS`) names every forcing and how it is read from its source series, scaled
 for the model and logged. Training, the forcing trajectory preparation and the rollout all go
-through it, so adding a forcing means adding an entry here (plus a data source) rather than
-touching each consumer.
+through it, so adding a forcing means adding an entry here rather than touching each consumer.
 
 A forcing trajectory is a dict, saved with `torch.save`, of:
 
@@ -16,7 +15,8 @@ non-finite value, is masked out.
 """
 
 import argparse
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -44,6 +44,12 @@ class Forcing:
         first optimiser step blow the loss up, so these put each forcing near unit scale.
     metric : str
         MLflow metric name the rollout logs the forcing under.
+    transform : Callable[[np.ndarray], np.ndarray]
+        Applied to the raw column values before standardisation. Identity by default; a value
+        that becomes non-finite under `transform` is masked out like missing data.
+    source : str | None
+        Another registered forcing whose series this one reads too, e.g. `log_co2`'s is `co2`.
+        Requesting `source` then includes this forcing automatically. `None` by default.
 
     """
 
@@ -53,6 +59,8 @@ class Forcing:
     mean: float
     scale: float
     metric: str
+    transform: Callable[[np.ndarray], np.ndarray] = lambda values: values  # noqa: E731
+    source: str | None = None
 
 
 FORCINGS: dict[str, Forcing] = {
@@ -60,6 +68,11 @@ FORCINGS: dict[str, Forcing] = {
     for forcing in (
         # Input4MIPs-derived monthly CO2 in ppm: ~350-430 for the historical period.
         Forcing("co2", "co2_ppm", "monthly", mean=350.0, scale=100.0, metric="forcing_co2_ppm"),
+        # log(CO2 ppm), derived from `co2`'s own series: CO2 forcing is roughly logarithmic.
+        Forcing(
+            "log_co2", "co2_ppm", "monthly", mean=math.log(350.0), scale=0.25,
+            metric="forcing_log_co2_ppm", transform=np.log, source="co2",
+        ),
         # ERA5 global ocean-mean SST in K at 6-hourly steps: ~288-292.
         Forcing("sst", "sst_k", "exact", mean=290.0, scale=2.0, metric="forcing_sst_k"),
     )
@@ -116,7 +129,8 @@ def parse_forcing_arg(value: str) -> tuple[str, Path]:
 
 
 def read_forcing_series(specs: Sequence[tuple[str, Path]]) -> dict[str, pd.DataFrame]:
-    """Read the source series of each `(name, path)` of `parse_forcing_arg`, keyed by name.
+    """Read the source series of each `(name, path)` of `parse_forcing_arg`, keyed by name, plus
+    any forcing derived from one of them (`Forcing.source`) not already given explicitly.
 
     Raises
     ------
@@ -129,7 +143,11 @@ def read_forcing_series(specs: Sequence[tuple[str, Path]]) -> dict[str, pd.DataF
         raise ValueError("At least one forcing is required.")
     if len(set(names)) != len(names):
         raise ValueError(f"Forcings must be unique, got {names}.")
-    return {name: pd.read_csv(path, parse_dates=["time"]) for name, path in specs}
+    series = {name: pd.read_csv(path, parse_dates=["time"]) for name, path in specs}
+    for derived in FORCINGS.values():
+        if derived.source in series and derived.name not in series:
+            series[derived.name] = series[derived.source]
+    return series
 
 
 def lookup(
@@ -159,7 +177,10 @@ def lookup(
         found = by_month.set_index("period")[forcing.column].reindex(index.to_period("M"))
     else:
         found = series.drop_duplicates("time").set_index("time")[forcing.column].reindex(index)
-    values = found.to_numpy(dtype=float)
+    raw = found.to_numpy(dtype=float)
+    # Suppress warnings from e.g. `log` of a non-finite/non-positive value; masked out below.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        values = forcing.transform(raw)
     present = np.isfinite(values)
     return np.where(present, values, 0.0), present
 

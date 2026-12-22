@@ -12,6 +12,8 @@
 #
 # `era5_data`, `co2_data` and `sst_data` should be registered assets (from fetch_era5 /
 # fetch_co2_forcing / fetch_sst_forcing). Forcing values missing at a step are masked out.
+# `co2_data` conditions the model on both CO2 and log(CO2) (`log_co2`); there is no separate
+# asset or input for `log_co2`, it reads `co2_data` again.
 # `sst_data` is optional: to train on CO2 alone, remove it here and under `jobs.train_aurora_cs.inputs`.
 # Training runs one forward/backward pass per adjacent triple of 6-hourly steps found in
 # `era5_data` - no separate rollout-preparation step is needed.
