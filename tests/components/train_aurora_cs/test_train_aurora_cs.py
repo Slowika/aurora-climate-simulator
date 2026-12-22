@@ -1,5 +1,6 @@
 import argparse
 import collections
+import math
 import random
 import sys
 from datetime import date, datetime
@@ -733,16 +734,17 @@ def test_main_passes_forcing_dropout_and_records_it_in_the_fingerprint(monkeypat
 def test_main_conditions_the_model_on_the_forcings_it_is_given(monkeypatch):
     call = invoke_main_capturing_train_loop(monkeypatch)
     config = call.kwargs["fingerprint"]["model_config"]
-    assert config["forcing_names"] == ("co2", "sst")
-    assert config["forcing_mean"] == (350.0, 290.0)
+    # `log_co2` is included automatically alongside `co2` (same series, no separate --forcing).
+    assert config["forcing_names"] == ("co2", "sst", "log_co2")
+    assert config["forcing_mean"] == (350.0, 290.0, math.log(350.0))
     assert config["embed_dim"] == training.MODEL_CONFIG["embed_dim"]
 
 
 def test_main_trains_on_co2_alone_when_no_sst_is_given(monkeypatch):
     call = invoke_main_capturing_train_loop(monkeypatch, forcings=("co2=co2.csv",))
     config = call.kwargs["fingerprint"]["model_config"]
-    assert config["forcing_names"] == ("co2",)
-    assert len(config["forcing_scale"]) == 1
+    assert config["forcing_names"] == ("co2", "log_co2")
+    assert len(config["forcing_scale"]) == 2
 
 
 def test_main_rejects_an_unknown_forcing(monkeypatch, capsys):

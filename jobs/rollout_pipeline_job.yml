@@ -9,6 +9,8 @@
 #       --set inputs.num_steps=8 --set inputs.start_time=2020-06-01T00:00:00
 #
 # `era5_data` and `co2_data` should be registered assets (from fetch_era5 / fetch_co2_forcing).
+# `co2_data` conditions the rollout on both CO2 and log(CO2) (`log_co2`); there is no separate
+# asset or input for `log_co2`, it reads `co2_data` again.
 # `sst_data` is a registered asset from fetch_sst_forcing. Models trained with SST need it; a model
 # trained on CO2 alone ignores it.
 # `model_id` is a model registered by train_aurora_cs, as '<model_name>/<version>'.

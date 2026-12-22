@@ -5,6 +5,7 @@ Looks up, for each 6-hourly step of the rollout, every forcing it is given a sou
 
 - `co2`: the input4MIPs-derived monthly CO2 concentration (ppm), repeating the month's value
   across its steps, no interpolation.
+- `log_co2`: log(CO2 ppm), from the same series as `co2`.
 - `sst`: the ERA5 global ocean-mean sea surface temperature (K) at exactly that step.
 
 Forcings are optional (a CO2-only model needs no SST), and a step a series does not cover is

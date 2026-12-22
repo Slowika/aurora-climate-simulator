@@ -1,7 +1,9 @@
 """Tests for `aurora_cs.forcing`."""
 
 import argparse
+import math
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -74,6 +76,40 @@ def test_a_month_outside_the_co2_series_is_masked_not_approximated(co2: pd.DataF
     assert actual["values"].tolist() == [[0.0]]
 
 
+def test_log_co2_reads_co2s_own_series_through_a_log_transform(co2: pd.DataFrame) -> None:
+    actual = forcing.build_trajectory({"log_co2": co2}, six_hourly(3))
+
+    assert actual["names"] == ["log_co2"]
+    assert actual["values"][:, 0].tolist() == pytest.approx([math.log(411.0)] * 3)
+    assert actual["mask"].all()
+    assert forcing.FORCINGS["log_co2"].column == forcing.FORCINGS["co2"].column
+
+
+def test_co2_and_log_co2_can_both_be_requested_from_the_same_series(co2: pd.DataFrame) -> None:
+    actual = forcing.build_trajectory({"co2": co2, "log_co2": co2}, six_hourly(1))
+
+    assert actual["names"] == ["co2", "log_co2"]
+    assert actual["values"][0].tolist() == pytest.approx([411.0, math.log(411.0)])
+
+
+def test_non_positive_values_are_masked_after_the_transform() -> None:
+    """`log` of a non-positive reading is non-finite, so it is masked like missing data."""
+    co2 = pd.DataFrame({"time": pd.to_datetime(["2020-02-01"]), "co2_ppm": [0.0]})
+
+    actual = forcing.build_trajectory({"log_co2": co2}, [START])
+
+    assert actual["mask"].tolist() == [[False]]
+    assert actual["values"].tolist() == [[0.0]]
+
+
+def test_forcing_transform_defaults_to_identity() -> None:
+    assert forcing.FORCINGS["co2"].transform(np.array([5.0])).tolist() == [5.0]
+
+
+def test_metric_name_for_log_co2() -> None:
+    assert forcing.metric_name("log_co2") == "forcing_log_co2_ppm"
+
+
 def test_sst_is_matched_on_exact_step_time(co2: pd.DataFrame) -> None:
     sst = sst_series(pd.date_range(START, periods=3, freq="6h"), [290.0, 291.0, 292.0])
 
@@ -144,13 +180,43 @@ def test_forcing_series_are_read_by_name(tmp_path) -> None:
 
     series = forcing.read_forcing_series([("co2", path)])
 
-    assert list(series) == ["co2"]
+    # `log_co2` is included automatically; see test_log_co2_is_included_automatically_when_co2_is_requested.
+    assert list(series) == ["co2", "log_co2"]
     assert series["co2"]["time"].dtype.kind == "M"
 
 
 def test_a_forcing_may_not_be_given_twice(tmp_path) -> None:
     with pytest.raises(ValueError, match="unique"):
         forcing.read_forcing_series([("co2", tmp_path / "a.csv"), ("co2", tmp_path / "b.csv")])
+
+
+def test_log_co2_is_included_automatically_when_co2_is_requested(tmp_path) -> None:
+    path = tmp_path / "co2.csv"
+    pd.DataFrame({"time": ["2020-01-01"], "co2_ppm": [410.0]}).to_csv(path, index=False)
+
+    series = forcing.read_forcing_series([("co2", path)])
+
+    assert list(series) == ["co2", "log_co2"]
+    assert series["log_co2"] is series["co2"]
+
+
+def test_log_co2_is_not_added_when_co2_is_not_requested(tmp_path) -> None:
+    path = tmp_path / "sst.csv"
+    pd.DataFrame({"time": ["2020-01-01"], "sst_k": [290.0]}).to_csv(path, index=False)
+
+    series = forcing.read_forcing_series([("sst", path)])
+
+    assert list(series) == ["sst"]
+
+
+def test_an_explicit_log_co2_series_is_not_overridden_by_auto_inclusion(tmp_path) -> None:
+    co2_path, log_co2_path = tmp_path / "co2.csv", tmp_path / "other_co2.csv"
+    pd.DataFrame({"time": ["2020-01-01"], "co2_ppm": [410.0]}).to_csv(co2_path, index=False)
+    pd.DataFrame({"time": ["2020-01-01"], "co2_ppm": [999.0]}).to_csv(log_co2_path, index=False)
+
+    series = forcing.read_forcing_series([("co2", co2_path), ("log_co2", log_co2_path)])
+
+    assert series["log_co2"]["co2_ppm"].iloc[0] == 999.0
 
 
 def make_trajectory(names, steps=3):
