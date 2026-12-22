@@ -1,8 +1,9 @@
-"""Loading, discovery and validation of the ERA5 and CO2 data for `train_aurora_cs`."""
+"""Loading, discovery and validation of the ERA5 and forcing data for `train_aurora_cs`."""
 
 import json
 import math
 import re
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import xarray as xr
 
 from aurora import Batch, Metadata
 
+from aurora_cs.forcing import build_trajectory
 from training_constants import ATMOS_VAR_MAP, PATCH_SIZE, SIX_HOURS, STATIC_VAR_MAP, SURF_VAR_MAP
 
 
@@ -40,13 +42,25 @@ def discover_times(era5_data: Path, cache: dict) -> list[pd.Timestamp]:
     return sorted(times)
 
 
-def co2_ppm_for(co2: pd.DataFrame, when: pd.Timestamp) -> float:
-    """Look up the monthly-mean CO2 ppm for `when`, falling back to the nearest month."""
-    exact = co2[(co2["time"].dt.year == when.year) & (co2["time"].dt.month == when.month)]
-    if len(exact):
-        return float(exact["co2_ppm"].iloc[0])
-    idx = (co2["time"] - when).abs().idxmin()
-    return float(co2.loc[idx, "co2_ppm"])
+ExampleForcings = dict[pd.Timestamp, tuple[torch.Tensor, torch.Tensor]]
+"""Forcing vector and presence mask for the target step of each example, keyed by `cur_t`."""
+
+
+def example_trajectory(series: Mapping[str, pd.DataFrame], examples: list[pd.Timestamp]) -> dict:
+    """The forcing trajectory over the target step of each example, as for a rollout."""
+    return build_trajectory(series, [cur_t + SIX_HOURS for cur_t in examples])
+
+
+def forcings_by_example(trajectory: dict, examples: list[pd.Timestamp]) -> ExampleForcings:
+    """Index the rows of `example_trajectory`'s result by the example they belong to."""
+    rows = zip(trajectory["values"], trajectory["mask"], strict=True)
+    return dict(zip(examples, rows, strict=True))
+
+
+def count_missing_forcings(trajectory: dict) -> dict[str, int]:
+    """For each forcing, how many steps of `trajectory` have no value."""
+    missing = (~trajectory["mask"]).sum(dim=0).tolist()
+    return dict(zip(trajectory["names"], missing, strict=True))
 
 
 def build_batch(era5_data: Path, cache: dict, static: xr.Dataset, when: pd.Timestamp) -> Batch:
@@ -150,23 +164,21 @@ def load_example(
     era5_data: Path,
     cache: dict,
     static: xr.Dataset,
-    co2: pd.DataFrame,
+    forcings: ExampleForcings,
     cur_t: pd.Timestamp,
     device: torch.device,
-) -> tuple[Batch, float, dict]:
+) -> tuple[Batch, torch.Tensor, torch.Tensor, dict]:
     """Load one training example on demand (so memory stays flat in the dataset size): the
-    2-step history window ending at `cur_t` on `device`, the CO2 forcing value for the next
-    step, and the ground-truth next step (left on the CPU)."""
+    2-step history window ending at `cur_t` on `device`, the forcing vector and presence mask
+    for the next step (on `device`), and the ground-truth next step (left on the CPU)."""
     next_t = cur_t + SIX_HOURS
     batch = build_batch(era5_data, cache, static, cur_t).to(device)
     for group, variables in (("surf_vars", batch.surf_vars), ("atmos_vars", batch.atmos_vars)):
         for name, value in variables.items():
             require_finite(value, f"input.{group}.{name}, history ending {cur_t}")
     target = load_target(era5_data, cache, next_t, batch.metadata.lat.shape[0])
-    forcing = co2_ppm_for(co2, next_t)
-    if not math.isfinite(forcing):
-        raise FloatingPointError(f"Non-finite CO2 forcing at {next_t}.")
-    return batch, forcing, target
+    forcing, mask = forcings[cur_t]
+    return batch, forcing.to(device), mask.to(device), target
 
 
 def require_finite(value: torch.Tensor, context: str) -> None:

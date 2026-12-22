@@ -4,8 +4,10 @@ adapters) and register the result as a model asset.
 Builds the "AuroraSmallPretrained" AuroraCS, freezes the wrapped Aurora, and trains on one-step
 prediction: for every adjacent triple of 6-hourly steps found in `era5_data`, a 2-step history
 window (the first two steps) is fed through a single forward pass and compared against the
-ground-truth third step, using `co2_data` for the matching CO2 forcing value. This is teacher-
-forced, single-step training - no autoregressive rollout.
+ground-truth third step, using the forcings given with `--forcing` (see `aurora_cs.forcing`) for
+the matching values; the model is conditioned on exactly those. A forcing with no value at a step is masked out for that example, and `--forcing-dropout` also masks
+each forcing at random so the model learns to work without it. This is teacher-forced,
+single-step training - no autoregressive rollout.
 """
 
 import argparse
@@ -21,6 +23,8 @@ import torch
 import xarray as xr
 
 from aurora_cs import AuroraCS, configure_mlflow_auth, save_checkpoint
+from aurora_cs.forcing import model_config as forcing_model_config
+from aurora_cs.forcing import parse_forcing_arg, read_forcing_series
 from aurora_cs.training_checkpoint import (
     check_writable,
     load_latest_training_state,
@@ -30,7 +34,15 @@ from aurora_cs.training_checkpoint import (
 )
 
 from training_constants import CHECKPOINT, MODEL_CONFIG, SIX_HOURS, STATIC_VAR_MAP
-from training_data import discover_examples, find_incomplete_shards, load_example, require_finite
+from training_data import (
+    count_missing_forcings,
+    discover_examples,
+    example_trajectory,
+    find_incomplete_shards,
+    forcings_by_example,
+    load_example,
+    require_finite,
+)
 from training_losses import LOSS_KINDS, compute_loss
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
@@ -71,6 +83,21 @@ def epoch_order(
     return rng.sample(examples, samples_per_epoch)
 
 
+def drop_forcings(
+    mask: torch.Tensor, probability: float, epoch: int, cur_t: pd.Timestamp
+) -> torch.Tensor:
+    """`mask` with each forcing additionally dropped with `probability`.
+
+    Seeded by `epoch` and `cur_t` alone, so a resumed run drops exactly what an uninterrupted
+    one would. Every forcing may be dropped at once.
+    """
+    if probability == 0:
+        return mask
+    rng = random.Random(f"{epoch}/{cur_t}")
+    dropped = [rng.random() < probability for _ in range(mask.shape[-1])]
+    return mask & ~torch.tensor(dropped, dtype=torch.bool, device=mask.device)
+
+
 def train_loop(
     model: AuroraCS,
     optimizer: torch.optim.Optimizer,
@@ -83,12 +110,14 @@ def train_loop(
     fingerprint: dict | None = None,
     loss_kind: str = "raw",
     samples_per_epoch: int | None = None,
+    forcing_dropout: float = 0.0,
     checkpoint_fs=None,
 ) -> None:
     """Train for `epochs`, resuming from the newest checkpoint in `checkpoint_dir` if present.
 
     Each epoch visits the examples chosen by `epoch_order`. `get_example(cur_t)` returns
-    `(batch, forcing, target)`.
+    `(batch, forcing, forcing_mask, target)`; each forcing is further masked out with
+    probability `forcing_dropout`.
     """
     if samples_per_epoch is not None and samples_per_epoch > len(examples):
         raise ValueError(
@@ -119,9 +148,10 @@ def train_loop(
         order = epoch_order(examples, epoch, samples_per_epoch)
         for i in range(position, len(order)):
             cur_t = order[i]
-            batch, forcing, target = get_example(cur_t)
+            batch, forcing, forcing_mask, target = get_example(cur_t)
+            forcing_mask = drop_forcings(forcing_mask, forcing_dropout, epoch, cur_t)
             optimizer.zero_grad()
-            pred = model(batch, forcing=forcing)
+            pred = model(batch, forcing=forcing, forcing_mask=forcing_mask)
             loss = compute_loss(pred, target, loss_kind)
             loss.backward()
             for name, param in model.named_parameters():
@@ -156,10 +186,29 @@ def parse_samples_per_epoch(value: str) -> int:
     return count
 
 
+def parse_probability(value: str) -> float:
+    """Validate a probability in [0, 1]."""
+    try:
+        probability = float(value)
+    except ValueError:
+        probability = -1.0
+    if not 0.0 <= probability <= 1.0:
+        raise argparse.ArgumentTypeError(f"expected a probability in [0, 1], got '{value}'")
+    return probability
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--era5-data", required=True)
-    parser.add_argument("--co2-data", required=True)
+    parser.add_argument(
+        "--forcing",
+        action="append",
+        type=parse_forcing_arg,
+        required=True,
+        metavar="NAME=PATH",
+        help="A forcing and the CSV of its source series; repeat for each forcing. The model "
+        "is conditioned on exactly these forcings.",
+    )
     parser.add_argument("--model-name", required=True)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -190,6 +239,12 @@ def main() -> None:
         "latitude-weighted, surface and atmosphere weighted equally.",
     )
     parser.add_argument(
+        "--forcing-dropout",
+        type=parse_probability,
+        default=0.1,
+        help="Probability of masking out each forcing, independently, for each training example.",
+    )
+    parser.add_argument(
         "--start-date", type=parse_date, help="First training date, inclusive (YYYY-MM-DD)."
     )
     parser.add_argument(
@@ -217,7 +272,8 @@ def main() -> None:
     logger.info(f"Using device: {device}")
 
     era5_data = Path(args.era5_data)
-    co2 = pd.read_csv(args.co2_data, parse_dates=["time"])
+    series = read_forcing_series(args.forcing)
+    model_config = {**MODEL_CONFIG, **forcing_model_config(list(series))}
 
     cache: dict = {}
     static = xr.open_zarr(str(era5_data / "static.zarr"), chunks=None)
@@ -234,6 +290,10 @@ def main() -> None:
         f"Training history/target coverage: {examples[0] - SIX_HOURS} to "
         f"{examples[-1] + SIX_HOURS}."
     )
+    trajectory = example_trajectory(series, examples)
+    forcings = forcings_by_example(trajectory, examples)
+    for name, missing in count_missing_forcings(trajectory).items():
+        logger.info(f"Forcing '{name}' is missing for {missing} of {len(examples)} example(s).")
     problems = find_incomplete_shards(era5_data, examples)
     if problems:
         details = "; ".join(f"{shard}: {', '.join(issues)}" for shard, issues in problems.items())
@@ -243,7 +303,7 @@ def main() -> None:
         )
 
     logger.info("Building AuroraCS (AuroraSmallPretrained config) and loading its checkpoint...")
-    model = AuroraCS(**MODEL_CONFIG).to(device)
+    model = AuroraCS(**model_config).to(device)
     model.aurora.load_checkpoint(name=CHECKPOINT)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -260,7 +320,8 @@ def main() -> None:
         "num_examples": len(examples),
         "first_example": str(examples[0]),
         "last_example": str(examples[-1]),
-        "model_config": MODEL_CONFIG,
+        "model_config": model_config,
+        "forcing_dropout": args.forcing_dropout,
         # Omitted for the original loss, so checkpoints made before `--loss` existed still resume.
         **({"loss": args.loss} if args.loss != "raw" else {}),
         # Omitted when every example is used, so checkpoints made before `--samples-per-epoch`
@@ -272,7 +333,7 @@ def main() -> None:
         model,
         optimizer,
         examples,
-        lambda cur_t: load_example(era5_data, cache, static, co2, cur_t, device),
+        lambda cur_t: load_example(era5_data, cache, static, forcings, cur_t, device),
         args.epochs,
         checkpoint_dir=checkpoint_path,
         checkpoint_fs=checkpoint_fs,
@@ -280,10 +341,11 @@ def main() -> None:
         fingerprint=fingerprint,
         loss_kind=args.loss,
         samples_per_epoch=args.samples_per_epoch,
+        forcing_dropout=args.forcing_dropout,
     )
 
     logger.info(f"Registering trained model as '{args.model_name}'...")
-    register_model(model, MODEL_CONFIG, args.model_name)
+    register_model(model, model_config, args.model_name)
     logger.info("Done.")
 
 

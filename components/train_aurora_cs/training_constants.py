@@ -23,19 +23,17 @@ STATIC_VAR_MAP = {
 }
 
 CHECKPOINT = "aurora-0.25-small-pretrained.ckpt"
-# "AuroraSmallPretrained" architecture; stored with the registered model to rebuild it.
-MODEL_CONFIG = dict(
-    encoder_depths=(2, 6, 2),
-    encoder_num_heads=(4, 8, 16),
-    decoder_depths=(2, 6, 2),
-    decoder_num_heads=(16, 8, 4),
-    embed_dim=256,
-    num_heads=8,
-    use_lora=False,
-    # CO2 in ppm is ~350-430 for the historical period; raw values make the first Adam step
-    # blow the loss up by orders of magnitude. Stored in the checkpoint, so rollout matches.
-    forcing_mean=350.0,
-    forcing_scale=100.0,
-)
+# "AuroraSmallPretrained" architecture; stored with the registered model to rebuild it. The
+# forcing names and standardisation are added per run from `aurora_cs.forcing`, according to
+# the forcings the run is given data for.
+MODEL_CONFIG = {
+    "encoder_depths": (2, 6, 2),
+    "encoder_num_heads": (4, 8, 16),
+    "decoder_depths": (2, 6, 2),
+    "decoder_num_heads": (16, 8, 4),
+    "embed_dim": 256,
+    "num_heads": 8,
+    "use_lora": False,
+}
 PATCH_SIZE = 4  # AuroraCS's default `patch_size`; history windows must be pre-cropped to it.
 SIX_HOURS = pd.Timedelta(hours=6)
